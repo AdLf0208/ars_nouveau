@@ -40,6 +40,15 @@
 #  L  volcanic differential: a bread dropped beside the volcanic link credits
 #     NOTHING (jar stays exactly 133, progress stays 1, bread remains) -
 #     volcanic ignores food, unlike the mycelial link in H.
+#  M  alchemical intake: upstream drains a POTION JAR below the link, not a
+#     dropped item (gate-alchemical.log P0). One custom-effect potion bottle
+#     (strength 1200/0) right-clicked on the jar fills it 100; the link then
+#     drains it to 0 and the linked jar rises by exactly
+#     75 + 1200/50 + 0*250 + 150 = 249.
+#  N  control: a water potion is refused by the jar (upstream canAccept);
+#     fill stays 0 and the linked jar stays 0.
+#  O  control: the same filled potion jar 2 blocks from the below-cell of a
+#     second alchemical link is never drained (fill stays 100, jar stays 0).
 # SELFTEST=1 flips A's assertion (jar must read 0) -> FAIL + EXIT:1.
 # CONTROL=1 (with CONTROL_GAME from launcher-game.sh env) first launches the
 # unmodded game: the jar id and the `/arsnouveau` command must be unknown there.
@@ -71,13 +80,16 @@ CAST_DAMAGE=5
 LINK=ars_nouveau:agronomic_sourcelink
 MYCELIAL=ars_nouveau:mycelial_sourcelink
 VOLCANIC=ars_nouveau:volcanic_sourcelink
+ALCHEMICAL=ars_nouveau:alchemical_sourcelink
+POTIONJAR=ars_nouveau:potion_jar
 JAR=ars_nouveau:source_jar
 TURRET=ars_nouveau:basic_spell_turret
 BREAD_VALUE=91
 COAL_VALUE=133
+POTION_VALUE=249
 FLOOR=100
 Y=$((FLOOR + 1))
-SOURCE=0 MATURE=0 CASTS=0 SPENT=0 T=0 JAR_FILL=0 PROGRESS=0
+SOURCE=0 MATURE=0 CASTS=0 SPENT=0 T=0 JAR_FILL=0 PROGRESS=0 FILL_AMOUNT= EFFECTS=
 
 [ -x "$CTL" ] || { echo "missing horizon-ctl: $CTL" >&2; exit 1; }
 [ -n "$GAME" ] && [ -x "$GAME" ] || { echo "GAME unset/missing: run launcher-game.sh build + env first" >&2; echo "EXIT:1"; exit 1; }
@@ -167,7 +179,7 @@ info() { # info X Y Z
     say "arsnouveau info $1 $2 $3"
     INFO_LINE=$(wait_line "$pat" "$before")
     [ -n "$INFO_LINE" ] || fail "no /arsnouveau info reply for $1 $2 $3"
-    for pair in SOURCE:source MATURE:mature CASTS:casts SPENT:spent JAR_FILL:fill PROGRESS:progress T:t; do
+    for pair in SOURCE:source MATURE:mature CASTS:casts SPENT:spent JAR_FILL:fill PROGRESS:progress FILL_AMOUNT:fill_amount EFFECTS:effects T:t; do
         value=$(field_of "${pair#*:}")
         [ -z "$value" ] || printf -v "${pair%%:*}" '%s' "$value"
     done
@@ -289,11 +301,22 @@ fi
 [ "$SOURCE" -gt 0 ] || fail "the jar took no source from an 81-crop field"
 [ $((SOURCE % PER_CYCLE)) -eq 0 ] \
     || fail "the jar holds $SOURCE, not a whole number of 1,620-source cycles"
+# A push cycle landing between the block-state read and the info snapshot
+# makes the pair disagree by one cycle (observed flake: state fill=5 vs
+# info source still at the fill=4 cycle). Retry the pair until consistent;
+# the assertion itself is unchanged.
 WANT_FILL=$(fill_for "$SOURCE")
+WANT_STATE=""
+for _ in $(seq 1 8); do
+    WANT_STATE=$(block_state "$((X0 + 1))" "$Y" 6)
+    jar_source $((X0 + 1)) $Y 6
+    WANT_FILL=$(fill_for "$SOURCE")
+    [ "$WANT_STATE" = "$JAR[fill=$WANT_FILL]" ] && break
+done
 [ "$JAR_FILL" = "$WANT_FILL" ] \
     || fail "the jar's fill is $JAR_FILL, expected $WANT_FILL for $SOURCE source"
-[ "$(block_state "$((X0 + 1))" "$Y" 6)" = "$JAR[fill=$WANT_FILL]" ] \
-    || fail "the block state says $(block_state "$((X0 + 1))" "$Y" 6), expected fill=$WANT_FILL"
+[ "$WANT_STATE" = "$JAR[fill=$WANT_FILL]" ] \
+    || fail "the block state says $WANT_STATE, expected fill=$WANT_FILL"
 echo "  $((SOURCE / PER_CYCLE)) cycles: the jar holds $SOURCE source, fill=$JAR_FILL (exact)"
 
 echo "== B: a link 20 blocks from the field samples nothing (control, inert) =="
@@ -494,6 +517,92 @@ K_ITEMS=$(item_entities_at 280 "$Y" -14)
 [ "${K_ITEMS:-0}" -ge 1 ] || fail "the far coal entity vanished (found ${K_ITEMS:-none})"
 echo "  20 blocks away: link progress=0, jar=0, coal entity remains (inert)"
 
+echo "== M/N/O: the alchemical sourcelink drains a potion jar below it =="
+# Station M: potion jar (268,101,-8) with the alchemical link directly above
+# it at (268,102,-8), source jar (269,102,-8) - z=-8 keeps every other
+# station's jar outside the push box (the mycelial jar at z=10 would otherwise
+# sort first and take the push). Station N: same shape at
+# x=280. Station O: alchemical (288,102,12) with its potion jar 2 blocks from
+# the below-cell (288,101,12), at (288,101,14). The jar sits one level up so
+# ctl interact can reach its west face - with the jar in the floor the link
+# occludes every face from the raycast (probe-alchemical1.log).
+ctl command "execute in minecraft:the_end run setblock 268 $Y -8 $POTIONJAR" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 268 $((Y + 1)) -8 $ALCHEMICAL" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 269 $((Y + 1)) -8 $JAR" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 280 $Y 12 $POTIONJAR" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 280 $((Y + 1)) 12 $ALCHEMICAL" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 281 $((Y + 1)) 12 $JAR" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 288 $Y 14 $POTIONJAR" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 288 $((Y + 1)) 12 $ALCHEMICAL" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 289 $((Y + 1)) 12 $JAR" >/dev/null
+ctl wait 8 >/dev/null
+case "$(block_state 268 $((Y + 1)) -8)" in "$ALCHEMICAL"*) ;; *) fail "the alchemical link did not place: $(block_state 268 $((Y + 1)) 12)" ;; esac
+case "$(block_state 268 "$Y" -8)" in "$POTIONJAR"*) ;; *) fail "the potion jar did not place: $(block_state 268 "$Y" 12)" ;; esac
+
+fill_with_strength_potion() { # fill_with_strength_potion JARX JARZ — one custom-effect bottle onto the jar's west face
+    # Clear first: a leftover water bottle from leg N would be what
+    # `ctl select minecraft:potion` picks, and the jar refuses water.
+    ctl command "clear @s minecraft:potion" >/dev/null
+    ctl command "give @s minecraft:potion[potion_contents={custom_effects:[{id:\"minecraft:strength\",duration:1200,amplifier:0}]}] 1" >/dev/null
+    ctl wait 5 >/dev/null
+    ctl select minecraft:potion >/dev/null
+    ctl interact "$1" "$Y" "$2" west --sneak >/dev/null
+    ctl wait 6 >/dev/null
+}
+
+echo "== M: one strength potion bottle fills the jar 100; the link drains it and the jar rises exactly 249 =="
+ctl command "execute in minecraft:the_end run tp @s 266.5 $Y -7.5" >/dev/null
+ctl wait 6 >/dev/null
+fill_with_strength_potion 268 -8
+info 268 $Y -8
+[ "${FILL_AMOUNT:-x}" = 100 ] || fail "one potion bottle filled the jar to ${FILL_AMOUNT:-none}, expected exactly 100"
+[ "${EFFECTS:-x}" = 1 ] || fail "the jar stored ${EFFECTS:-none} effects, expected 1 (custom strength)"
+M_POTIONS=$(ctl inventory | jq -r '.counts["minecraft:potion"] // 0')
+[ "${M_POTIONS:-0}" -ge 1 ] || fail "the creative fill consumed the potion bottle (expected upstream creative branch: kept)"
+ctl wait 220 >/dev/null
+info 268 $((Y + 1)) -8
+[ "${SOURCE:-x}" = 0 ] || fail "the alchemical link still holds $SOURCE after the push cycles"
+jar_source 269 $((Y + 1)) -8
+[ "$SOURCE" = "$POTION_VALUE" ] \
+    || fail "one drained potion raised the jar to $SOURCE, expected exactly $POTION_VALUE (75 + 1200/50 + 150)"
+info 268 $Y -8
+[ "${FILL_AMOUNT:-x}" = 0 ] || fail "the potion jar still holds ${FILL_AMOUNT:-none} after the drain, expected 0 (100 drained)"
+echo "  1 bottle: jar fill 100 -> 0, linked jar 0 -> $POTION_VALUE (exactly 75 + 1200/50 + 150)"
+
+echo "== N: a water potion is refused by the jar and credits nothing (control) =="
+ctl command "execute in minecraft:the_end run tp @s 278.5 $Y 12.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "clear @s minecraft:potion" >/dev/null
+ctl give minecraft:potion 1 >/dev/null
+ctl wait 5 >/dev/null
+ctl select minecraft:potion >/dev/null
+ctl interact 280 $Y 12 west --sneak >/dev/null
+ctl wait 6 >/dev/null
+info 280 $Y 12
+[ "${FILL_AMOUNT:-x}" = 0 ] || fail "a water potion filled the jar to ${FILL_AMOUNT:-none}, expected 0 (canAccept refuses water)"
+[ "${EFFECTS:-x}" = 0 ] || fail "the water fill stored ${EFFECTS:-none} effects, expected 0"
+ctl wait 220 >/dev/null
+info 280 $((Y + 1)) 12
+[ "${SOURCE:-x}" = 0 ] || fail "the water-fed alchemical link holds $SOURCE source"
+jar_source 281 $((Y + 1)) 12
+[ "$SOURCE" = 0 ] || fail "the refused water potion raised its jar to $SOURCE, expected 0"
+echo "  water refused: fill=0, link source=0, jar=0 (inert, upstream canAccept)"
+
+echo "== O: a filled jar 2 blocks from the below-cell is never drained (control, inert) =="
+ctl command "execute in minecraft:the_end run tp @s 286.5 $Y 13.5" >/dev/null
+ctl wait 6 >/dev/null
+fill_with_strength_potion 288 14
+info 288 $Y 14
+[ "${FILL_AMOUNT:-x}" = 100 ] || fail "the far potion jar filled to ${FILL_AMOUNT:-none}, expected 100"
+ctl wait 220 >/dev/null
+info 288 $((Y + 1)) 12
+[ "${SOURCE:-x}" = 0 ] || fail "the far alchemical link holds $SOURCE source"
+jar_source 289 $((Y + 1)) 12
+[ "$SOURCE" = 0 ] || fail "the far jar holds $SOURCE source, so the drain is not range-bound"
+info 288 $Y 14
+[ "${FILL_AMOUNT:-x}" = 100 ] || fail "the far potion jar drained to ${FILL_AMOUNT:-none}, expected still 100 (outside Manhattan 1 of below)"
+echo "  out of reach: potion jar still fill_amount=100, link source=0, jar=0 (inert)"
+
 echo "== F: every carried recipe crafts in a real crafting table =="
 rejected=""
 if [ -f "$HORIZON_HOME/logs/latest.log" ]; then
@@ -514,4 +623,4 @@ ctl wait 3
 [ -z "$rejected" ] || fail "the server rejected a carried recipe ingredient (see lines above)"
 echo "  no recipe ingredient was rejected at load"
 
-echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, the crop-fed loop's turret casts, eating bread credits no mycelial source while one dropped bread raises its jar by exactly 91 and a bread 20 blocks away is inert, one dropped coal raises a volcanic jar by exactly 133 while a coal 20 blocks away and a bread beside the link credit nothing, and all five carried recipes craft in a real crafting table with no rejected ingredient"
+echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, the crop-fed loop's turret casts, eating bread credits no mycelial source while one dropped bread raises its jar by exactly 91 and a bread 20 blocks away is inert, one dropped coal raises a volcanic jar by exactly 133 while a coal 20 blocks away and a bread beside the link credit nothing, one strength potion bottle filling the potion jar below the alchemical link drains to raise its jar by exactly 249 while a refused water potion and an out-of-reach filled jar credit nothing, and all seven carried recipes craft in a real crafting table with no rejected ingredient"

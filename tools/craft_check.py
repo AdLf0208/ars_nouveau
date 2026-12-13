@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Craft all five recipes the ars_nouveau package carries, in a real crafting table.
+"""Craft all seven recipes the ars_nouveau package carries, in a real crafting table.
 
 Called by `tools/e2e.sh` with the open game's control socket. The crafting
 table exposes the 3x3 grid as slots 100-108 (row-major) and the result as 200
@@ -187,6 +187,27 @@ def main() -> int:
         "ars_nouveau:volcanic_sourcelink", 1, "minecraft:lava_bucket",
         remainder="minecraft:bucket",
     )
+    # alchemical_sourcelink: " s "/"gig"/" s " (amethyst, gold, brewing stand centre)
+    check(
+        "alchemical sourcelink: 2 amethyst, 2 gold and a brewing stand in the centre",
+        [(AMETHYST, 2), (GOLD, 2), ("minecraft:brewing_stand", 1)],
+        [
+            (AMETHYST, every(GRID["tm"], GRID["bm"])),
+            (GOLD, every(GRID["ml"], GRID["mr"])),
+            ("minecraft:brewing_stand", every(GRID["mm"])),
+        ],
+        "ars_nouveau:alchemical_sourcelink", 1, "minecraft:brewing_stand",
+    )
+    # potion_jar: shapeless source jar + amethyst (abjuration essence stand-in)
+    check(
+        "potion jar: a source jar and an amethyst shard, shapeless",
+        [("ars_nouveau:source_jar", 1), (AMETHYST, 1)],
+        [
+            ("ars_nouveau:source_jar", every(GRID["tl"])),
+            (AMETHYST, every(GRID["mm"])),
+        ],
+        "ars_nouveau:potion_jar", 1, AMETHYST,
+    )
     # source_jar: yyy / x x / yyy (oak slab frame, glass sides)
     check(
         "source jar: 6 oak slabs around 2 glass",
@@ -221,7 +242,7 @@ def main() -> int:
         for line in failures:
             print(f"  FAIL {line}", file=sys.stderr)
         return 1
-    print("  all five carried recipes craft their declared id and count, the grid empties (bucket remainder aside),")
+    print("  all seven carried recipes craft their declared id and count, the grid empties (bucket remainder aside),")
     print("  each distinctive ingredient is consumed, and two wrong-ingredient controls craft nothing")
     return 0
 

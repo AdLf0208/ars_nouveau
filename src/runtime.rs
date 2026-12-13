@@ -36,6 +36,15 @@ pub const SOURCE_RANGE: i32 = 10;
 pub const MYCELIAL_PERIOD: i64 = 40;
 /// `VolcanicSourcelinkTile.tick`: intake runs on `gameTime % 20 == 0`.
 pub const VOLCANIC_PERIOD: i64 = 20;
+/// `AlchemicalSourcelinkTile.tick`: intake runs on `gameTime % 20 == 0`.
+pub const ALCHEMICAL_PERIOD: i64 = 20;
+/// `PotionJarTile.getMaxFill`: a potion jar holds this much potion.
+pub const POTION_JAR_CAPACITY: i32 = 10_000;
+/// One potion bottle into a potion jar, and one drain out of it, is 100
+/// (`PotionJar.useItemOn` / `AlchemicalSourcelinkTile.tick`'s `remove(100)`).
+pub const POTION_JAR_DRAIN: i32 = 100;
+/// `AlchemicalSourcelinkTile.tick`: the value before any effect is counted.
+pub const POTION_BASE_SOURCE: i32 = 75;
 
 /// The vanilla crops the field counts, with the `age` they are grown at
 /// (`CropBlock`'s 0..7, `BeetrootBlock`'s 0..3, `SweetBerryBushBlock`'s 0..3,
@@ -231,6 +240,131 @@ pub fn fuel_progress() -> i32 {
 #[must_use]
 pub fn volcanic_intake_due(game_time: i64) -> bool {
     game_time.rem_euclid(VOLCANIC_PERIOD) == 0
+}
+
+/// One potion effect as the alchemical link values it: its id, its
+/// duration in ticks and its amplifier (`MobEffectInstance`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PotionEffect {
+    /// The effect id (`minecraft:strength`).
+    pub id: String,
+    /// Duration in ticks.
+    pub duration: i32,
+    /// Amplifier (0 is level I).
+    pub amplifier: i32,
+}
+
+/// The potion contents a potion jar holds, as this port can read them:
+/// the registered potion id (possibly empty for a custom-effects-only
+/// potion) and the custom effects. Upstream stores a whole
+/// `PotionContents` and expands the potion id's own effects when
+/// valuing; the pin has no surface for that expansion
+/// (`blocked(Host::potion_effects)` in the gate log), so only the
+/// custom effects are valued here.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PotionContents {
+    /// The registered potion id, empty when the potion carries none.
+    pub potion: String,
+    /// The custom effects in the contents.
+    pub effects: Vec<PotionEffect>,
+}
+
+impl PotionContents {
+    /// Whether these contents may go into a potion jar at all
+    /// (`PotionJarTile.validContentTypeForJar`: never water or mundane).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        !matches!(
+            self.potion.as_str(),
+            "minecraft:water" | "minecraft:mundane"
+        )
+    }
+
+    /// Whether there is anything in the jar at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.potion.is_empty() && self.effects.is_empty()
+    }
+}
+
+/// The source 100 drained units of a potion are worth to the alchemical
+/// sourcelink, as `AlchemicalSourcelinkTile.tick` computes it: 75 base,
+/// then per effect `duration / 50 + amplifier * 250 + 150`, and when
+/// more than one distinct effect type is present the running total is
+/// multiplied by `2.1 ^ distinct_types` (the Java `int *= double`
+/// cast). Durations and amplifiers are clamped at 0: a valid potion
+/// never carries negative ones, and a corrupt jar must not mint a
+/// negative drain.
+#[must_use]
+pub fn potion_source(effects: &[PotionEffect]) -> i32 {
+    let mut source = POTION_BASE_SOURCE;
+    let mut distinct: Vec<&str> = Vec::new();
+    for effect in effects {
+        source = source
+            .saturating_add(effect.duration.max(0) / 50)
+            .saturating_add(effect.amplifier.max(0).saturating_mul(250))
+            .saturating_add(150);
+        if !distinct.contains(&effect.id.as_str()) {
+            distinct.push(&effect.id);
+        }
+    }
+    if distinct.len() > 1 {
+        source = (f64::from(source) * 2.1f64.powi(distinct.len() as i32)) as i32;
+    }
+    source
+}
+
+/// Whether the alchemical link takes its 20-tick drain on this game tick
+/// (`gameTime % 20 == 0`).
+#[must_use]
+pub fn alchemical_intake_due(game_time: i64) -> bool {
+    game_time.rem_euclid(ALCHEMICAL_PERIOD) == 0
+}
+
+/// The alchemical guard (`AlchemicalSourcelinkTile.tick:38`):
+/// `(source > 0 && canAcceptSource(source)) || getSource() <= 0`, where
+/// `canAcceptSource` simulates a receive and answers whether anything
+/// fits. An empty link therefore always accepts; a non-empty link
+/// accepts while it holds less than its capacity.
+#[must_use]
+pub fn alchemical_accepts(current: i32, value: i32) -> bool {
+    value > 0 && (current <= 0 || current < LINK_CAPACITY)
+}
+
+/// Whether a potion jar under the link drains this pass
+/// (`findNearbyPotion`: `tile.getAmount() >= 100`).
+#[must_use]
+pub fn potion_jar_ready(fill: i32) -> bool {
+    fill >= POTION_JAR_DRAIN
+}
+
+/// Whether a potion jar holding `fill` of `stored` contents accepts
+/// `incoming` (`PotionJarTile.canAccept` for one 100-unit bottle):
+/// valid contents only, and either the jar is empty or the contents
+/// match and the bottle fits whole.
+#[must_use]
+pub fn potion_can_accept(fill: i32, stored: &PotionContents, incoming: &PotionContents) -> bool {
+    incoming.is_valid()
+        && (fill <= 0
+            || (POTION_JAR_DRAIN <= POTION_JAR_CAPACITY - fill.max(0) && stored == incoming))
+}
+
+/// The fill after adding `amount` (`PotionJarTile.add`): clamped to the
+/// jar's capacity, a negative fill reading as empty.
+#[must_use]
+pub fn potion_add(fill: i32, amount: i32) -> i32 {
+    fill.max(0)
+        .saturating_add(amount.max(0))
+        .min(POTION_JAR_CAPACITY)
+}
+
+/// The fill after removing `amount`, and whether the contents clear
+/// with it (`PotionJarTile.remove`: at 0 the data resets to empty; this
+/// port's jar is never locked, see the gate log P6).
+#[must_use]
+pub fn potion_remove(fill: i32, amount: i32) -> (i32, bool) {
+    let remaining = fill.max(0).saturating_sub(amount.max(0)).max(0);
+    (remaining, remaining == 0)
 }
 
 /// The `age` at which `block` is grown, if it is a crop this slice counts.
@@ -711,5 +845,119 @@ mod tests {
         assert!(volcanic_intake_due(400));
         assert!(!volcanic_intake_due(19));
         assert!(!volcanic_intake_due(21));
+    }
+
+    fn effect(id: &str, duration: i32, amplifier: i32) -> PotionEffect {
+        PotionEffect {
+            id: id.to_string(),
+            duration,
+            amplifier,
+        }
+    }
+
+    #[test]
+    fn an_empty_potion_is_worth_the_base_seventy_five() {
+        // AlchemicalSourcelinkTile.tick: int source = 75, then per-effect adds.
+        assert_eq!(potion_source(&[]), 75);
+    }
+
+    #[test]
+    fn one_custom_effect_adds_duration_amplifier_and_flat() {
+        // 75 + 1200/50 + 0*250 + 150 = 249.
+        assert_eq!(potion_source(&[effect("minecraft:strength", 1200, 0)]), 249);
+        // 75 + 3600/50 + 1*250 + 150 = 547.
+        assert_eq!(potion_source(&[effect("minecraft:strength", 3600, 1)]), 547);
+    }
+
+    #[test]
+    fn two_distinct_effects_multiply_by_two_point_one_squared() {
+        // base 75 + (24+150) + (12+150) = 411; distinct=2: (int)(411 * 2.1^2) = 1812.
+        let effects = [
+            effect("minecraft:strength", 1200, 0),
+            effect("minecraft:speed", 600, 0),
+        ];
+        assert_eq!(potion_source(&effects), 1812);
+    }
+
+    #[test]
+    fn the_same_effect_twice_does_not_multiply() {
+        let effects = [
+            effect("minecraft:strength", 1200, 0),
+            effect("minecraft:strength", 1200, 0),
+        ];
+        assert_eq!(potion_source(&effects), 423, "75 + 2*(24+150), distinct=1");
+    }
+
+    #[test]
+    fn the_alchemical_link_feeds_every_twenty_ticks() {
+        assert_eq!(ALCHEMICAL_PERIOD, 20, "gameTime % 20 == 0");
+        assert!(alchemical_intake_due(0));
+        assert!(alchemical_intake_due(20));
+        assert!(alchemical_intake_due(400));
+        assert!(!alchemical_intake_due(19));
+        assert!(!alchemical_intake_due(21));
+    }
+
+    #[test]
+    fn the_alchemical_guard_follows_can_accept_source() {
+        assert!(alchemical_accepts(0, 249), "an empty link always accepts");
+        assert!(alchemical_accepts(100, 249), "room left accepts");
+        assert!(
+            !alchemical_accepts(LINK_CAPACITY, 249),
+            "a full link refuses"
+        );
+        assert!(!alchemical_accepts(0, 0), "no value, no drain");
+    }
+
+    #[test]
+    fn a_potion_jar_only_drains_at_a_hundred_or_more() {
+        // findNearbyPotion: tile.getAmount() >= 100.
+        assert!(!potion_jar_ready(0));
+        assert!(!potion_jar_ready(99));
+        assert!(potion_jar_ready(100));
+        assert!(potion_jar_ready(POTION_JAR_CAPACITY));
+    }
+
+    #[test]
+    fn a_potion_jar_accepts_only_matching_valid_contents() {
+        let strength = PotionContents {
+            potion: String::new(),
+            effects: vec![effect("minecraft:strength", 1200, 0)],
+        };
+        let water = PotionContents {
+            potion: "minecraft:water".to_string(),
+            effects: vec![],
+        };
+        let empty = PotionContents::default();
+        assert!(
+            potion_can_accept(0, &empty, &strength),
+            "an empty jar takes any valid contents"
+        );
+        assert!(
+            potion_can_accept(500, &strength, &strength),
+            "the same contents top up"
+        );
+        assert!(
+            !potion_can_accept(500, &strength, &water),
+            "water is never valid jar contents"
+        );
+        assert!(
+            !potion_can_accept(POTION_JAR_CAPACITY, &strength, &strength),
+            "a full jar takes no more"
+        );
+    }
+
+    #[test]
+    fn potion_fill_adds_and_clamps_at_capacity() {
+        assert_eq!(potion_add(0, POTION_JAR_DRAIN), 100);
+        assert_eq!(potion_add(9_950, 100), POTION_JAR_CAPACITY);
+        assert_eq!(potion_add(-5, 100), 100, "a negative fill reads as empty");
+    }
+
+    #[test]
+    fn potion_remove_drains_and_clears_at_zero() {
+        assert_eq!(potion_remove(100, 100), (0, true));
+        assert_eq!(potion_remove(250, 100), (150, false));
+        assert_eq!(potion_remove(50, 100), (0, true), "never below zero");
     }
 }

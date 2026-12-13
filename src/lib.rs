@@ -1,4 +1,4 @@
-//! Ars Nouveau for Horizon — the source loop as one `impl Hooks` and five
+//! Ars Nouveau for Horizon — the source loop as one `impl Hooks` and seven
 //! block-entity Parts.
 //!
 //! Migrated from the retired `.hnmod` bundle (pin `1d63e0a`) to the flat native `.hmod` at
@@ -10,7 +10,13 @@
 //! from each food item entity in its inflate-1 box (bread = 91 source), then pushes to a
 //! jar on the same 100-tick cycle. Slice 3 adds the volcanic sourcelink: every 20 ticks
 //! it consumes one fuel item entity in the same box, worth its smelting burn time over
-//! 12 (coal = 133 source), and pushes on the same cycle. The pure rules are [`runtime`], unit-tested by
+//! 12 (coal = 133 source), and pushes on the same cycle. Slice 4 adds the
+//! alchemical sourcelink with its potion jar: every 20 ticks it drains 100
+//! units from a potion jar within Manhattan 1 of the cell below it and
+//! credits 75 plus, per stored effect, `duration/50 + amplifier*250 + 150`
+//! (times `2.1^distinct` past one distinct effect), pushing on the same
+//! cycle; a potion bottle right-clicked on the jar fills it by 100. The
+//! pure rules are [`runtime`], unit-tested by
 //! `cargo test` alone; this file is only the game glue.
 //!
 //! Gate at `11cd443` (see `notes.md`, migration section): BE Parts
@@ -26,17 +32,20 @@ pub mod runtime;
 use std::sync::LazyLock;
 
 use mod_api::{
-    self, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent, BlockEntityTickReply,
-    BlockEntityTicksEvent, BlockPart, Command, CommandArgumentValue, Compound, Flow, Hooks, Host,
-    LevelRef, LevelSide, RegisterCommandsEvent, Registrar, RegistrationContext, RunModCommandEvent,
-    ServerHost, Tag, Text,
+    self, BlockClick, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent,
+    BlockEntityTickReply, BlockEntityTicksEvent, BlockPart, Command, CommandArgumentValue,
+    Compound, Flow, Hooks, Host, HostTransaction, Identifier, InteractionResult, ItemPlace,
+    ItemResource, ItemStack, LevelRef, LevelSide, RegisterCommandsEvent, Registrar,
+    RegistrationContext, RunModCommandEvent, ServerHost, Tag, Text, UseItemOnEvent,
 };
 use runtime::{
-    CAST_COST, CAST_DAMAGE, JAR_CAPACITY, LINK_CAPACITY, LINK_RANGE, Mob, PUSH_RANGE, SOURCE_RANGE,
-    Store, cast_target, crop_max_age, field_source, fill_state, food_progress, food_source,
-    fuel_progress, fuel_source, intake_due, is_magic_food, is_mature_crop, offsets_within,
-    push_due, push_target, saturation_modifier, take_across, transfer, volcanic_intake_due,
-    within_manhattan,
+    CAST_COST, CAST_DAMAGE, JAR_CAPACITY, LINK_CAPACITY, LINK_RANGE, Mob, POTION_JAR_CAPACITY,
+    POTION_JAR_DRAIN, PUSH_RANGE, PotionContents, PotionEffect, SOURCE_RANGE, Store,
+    alchemical_accepts, alchemical_intake_due, cast_target, crop_max_age, field_source, fill_state,
+    food_progress, food_source, fuel_progress, fuel_source, intake_due, is_magic_food,
+    is_mature_crop, offsets_within, potion_add, potion_can_accept, potion_jar_ready, potion_remove,
+    potion_source, push_due, push_target, saturation_modifier, take_across, transfer,
+    volcanic_intake_due, within_manhattan,
 };
 
 /// The agronomic sourcelink (`BlockRegistry.AGRONOMIC_SOURCELINK`).
@@ -45,6 +54,10 @@ const LINK: &str = "ars_nouveau:agronomic_sourcelink";
 const MYCELIAL: &str = "ars_nouveau:mycelial_sourcelink";
 /// The volcanic sourcelink (`BlockRegistry.VOLCANIC_BLOCK`).
 const VOLCANIC: &str = "ars_nouveau:volcanic_sourcelink";
+/// The alchemical sourcelink (`BlockRegistry.ALCHEMICAL_BLOCK`).
+const ALCHEMICAL: &str = "ars_nouveau:alchemical_sourcelink";
+/// The potion jar (`BlockRegistry.POTION_JAR`), the alchemical link's feeder.
+const POTION_JAR: &str = "ars_nouveau:potion_jar";
 /// The source jar (`BlockRegistry.SOURCE_JAR`).
 const JAR: &str = "ars_nouveau:source_jar";
 /// The basic spell turret (`BlockRegistry.BASIC_SPELL_TURRET`).
@@ -54,6 +67,8 @@ const TURRET: &str = "ars_nouveau:basic_spell_turret";
 const LINK_TYPE: &str = "agronomic_sourcelink";
 const MYCELIAL_TYPE: &str = "mycelial_sourcelink";
 const VOLCANIC_TYPE: &str = "volcanic_sourcelink";
+const ALCHEMICAL_TYPE: &str = "alchemical_sourcelink";
+const POTION_JAR_TYPE: &str = "potion_jar";
 const JAR_TYPE: &str = "source_jar";
 const TURRET_TYPE: &str = "basic_spell_turret";
 
@@ -69,6 +84,14 @@ const FOOD_COMPONENT: &str = "minecraft:food";
 const NUTRITION: &str = "nutrition";
 const SATURATION: &str = "saturation";
 const SATURATION_MODIFIER: &str = "saturation_modifier";
+/// The potion jar's saved keys (`PotionJarTile.saveAdditional`: the fill
+/// amount; this port stores the parsed contents beside it - see the
+/// gate log P2 storage deviation).
+const KEY_POTION_FILL: &str = "currentFill";
+const KEY_POTION_ID: &str = "potion_id";
+const KEY_POTION_EFFECTS: &str = "potion_effects";
+/// The item component a potion stack carries its contents in.
+const POTION_COMPONENT: &str = "minecraft:potion_contents";
 /// The jar's block-state property (`SourceJar.fill`, 0..=11).
 const FILL: &str = "fill";
 
@@ -80,7 +103,7 @@ struct Mod;
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
-    /// Declare the five block entity types and their Parts.
+    /// Declare the seven block entity types and their Parts.
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
         let link = r.block_entity_type(LINK_TYPE).blocks(&[LINK]).build();
         let _ = r.block_entity_part(&link, LinkPart);
@@ -94,6 +117,16 @@ impl Hooks for Mod {
             .blocks(&[VOLCANIC])
             .build();
         let _ = r.block_entity_part(&volcanic, VolcanicPart);
+        let alchemical = r
+            .block_entity_type(ALCHEMICAL_TYPE)
+            .blocks(&[ALCHEMICAL])
+            .build();
+        let _ = r.block_entity_part(&alchemical, AlchemicalPart);
+        let potion_jar = r
+            .block_entity_type(POTION_JAR_TYPE)
+            .blocks(&[POTION_JAR])
+            .build();
+        let _ = r.block_entity_part(&potion_jar, PotionJarPart);
         let jar = r.block_entity_type(JAR_TYPE).blocks(&[JAR]).build();
         let _ = r.block_entity_part(&jar, JarPart);
         let turret = r.block_entity_type(TURRET_TYPE).blocks(&[TURRET]).build();
@@ -220,6 +253,60 @@ impl BlockEntityPart for VolcanicPart {
 
     fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         tick_volcanic(host, event);
+    }
+}
+
+/// The alchemical sourcelink: drain a potion jar below it every 20
+/// ticks, push to a jar every 100 (upstream `AlchemicalSourcelinkTile.tick`
+/// calling `SourcelinkTile.tick` first). It reads no dropped items.
+struct AlchemicalPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for AlchemicalPart {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for AlchemicalPart {
+    fn block_entity(&self, _: LevelSide, _: &mut BlockEntityEvent<'_>) -> Option<Compound> {
+        Some(Compound::new())
+    }
+
+    fn block_entity_ticks(&self, _: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        event.ticks = true;
+    }
+
+    fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        tick_alchemical(host, event);
+    }
+}
+
+/// The potion jar: clamp its fill, show its `fill` state, and take a
+/// potion bottle right-click for +100 fill (the glass bottle comes
+/// back to a survival hand, upstream `PotionJar.useItemOn`).
+struct PotionJarPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for PotionJarPart {
+    fn use_item_on(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseItemOnEvent<'_>,
+    ) -> Option<InteractionResult> {
+        potion_jar_click(host, event.click, event.click.stack)
+    }
+}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for PotionJarPart {
+    fn block_entity(&self, _: LevelSide, _: &mut BlockEntityEvent<'_>) -> Option<Compound> {
+        Some(Compound::new())
+    }
+
+    fn block_entity_ticks(&self, _: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        event.ticks = true;
+    }
+
+    fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        tick_potion_jar(host, event);
     }
 }
 
@@ -369,6 +456,264 @@ fn tick_volcanic(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>
     if !changed {
         *event.reply = BlockEntityTickReply::Unchanged;
     }
+}
+
+fn tick_alchemical(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+    let Some(level) = level_in_place(host) else {
+        *event.reply = BlockEntityTickReply::Unchanged;
+        return;
+    };
+    let pos = event.pos;
+    let game_time = level.game_time(&*host).unwrap_or(0);
+    let mut link = Store::new(LINK_CAPACITY);
+    link.insert(read_int(&event.entity.nbt, KEY_SOURCE));
+    // Upstream order: super.tick() pushes first, then the %20 drain runs.
+    if push_due(game_time) && link.source() > 0 {
+        push_to_jar(host, level, pos, &mut link);
+    }
+    if alchemical_intake_due(game_time) && link.source() < LINK_CAPACITY {
+        drain_potion_jar(host, level, pos, &mut link);
+    }
+    if read_int(&event.entity.nbt, KEY_SOURCE) != link.source() {
+        write_int(&mut event.entity.nbt, KEY_SOURCE, link.source());
+    } else {
+        *event.reply = BlockEntityTickReply::Unchanged;
+    }
+}
+
+/// The first ready potion jar for the alchemical drain
+/// (`findNearbyPotion`: Manhattan 1 around the cell below the link,
+/// fill at least 100), in sorted position order. Unlike the volcanic
+/// scan this never falls through to a second jar: upstream returns the
+/// first ready jar and the guard decides.
+fn drain_potion_jar(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], link: &mut Store) {
+    let below = [pos[0], pos[1] - 1, pos[2]];
+    let mut candidates: Vec<[i32; 3]> = Vec::new();
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            for dz in -1..=1 {
+                let cell = [below[0] + dx, below[1] + dy, below[2] + dz];
+                if within_manhattan(below, cell, 1) {
+                    candidates.push(cell);
+                }
+            }
+        }
+    }
+    candidates.sort_unstable();
+    for cell in candidates {
+        if block_id(&*host, level, cell).as_deref() != Some(POTION_JAR) {
+            continue;
+        }
+        let Some((fill, contents)) = potion_jar_state(&*host, level, cell) else {
+            continue;
+        };
+        if !potion_jar_ready(fill) {
+            continue;
+        }
+        let value = potion_source(&contents.effects);
+        if !alchemical_accepts(link.source(), value) {
+            return;
+        }
+        let (remaining, clear) = potion_remove(fill, POTION_JAR_DRAIN);
+        let empty = PotionContents::default();
+        write_potion_jar(
+            host,
+            level,
+            cell,
+            remaining,
+            if clear { &empty } else { &contents },
+        );
+        link.insert(value);
+        return;
+    }
+}
+
+/// `(fill, contents)` of the potion jar at `pos`, `None` without a
+/// readable block entity there.
+fn potion_jar_state(
+    host: &dyn Host,
+    level: LevelRef,
+    pos: [i32; 3],
+) -> Option<(i32, PotionContents)> {
+    let data = host.block_entity(level, pos)?.data(host)?;
+    let fill = read_int(&data, KEY_POTION_FILL);
+    let mut contents = PotionContents {
+        potion: tag_of(&data, KEY_POTION_ID)
+            .and_then(|tag| match tag {
+                Tag::String(value) => Some(value.to_string_lossy()),
+                _ => None,
+            })
+            .unwrap_or_default(),
+        effects: Vec::new(),
+    };
+    if let Some(Tag::List(entries)) = tag_of(&data, KEY_POTION_EFFECTS) {
+        for entry in entries {
+            if let Tag::Compound(effect) = entry {
+                let id = tag_of(effect, "id").and_then(|tag| match tag {
+                    Tag::String(value) => Some(value.to_string_lossy()),
+                    _ => None,
+                });
+                if let Some(id) = id {
+                    contents.effects.push(PotionEffect {
+                        id,
+                        duration: tag_of(effect, "duration").and_then(tag_i32).unwrap_or(0),
+                        amplifier: tag_of(effect, "amplifier").and_then(tag_i32).unwrap_or(0),
+                    });
+                }
+            }
+        }
+    }
+    Some((fill, contents))
+}
+
+/// Writes a potion jar's fill and contents through its block entity.
+fn write_potion_jar(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    fill: i32,
+    contents: &PotionContents,
+) {
+    let mut data = Compound::new();
+    write_int(
+        &mut data,
+        KEY_POTION_FILL,
+        fill.clamp(0, POTION_JAR_CAPACITY),
+    );
+    write_string(&mut data, KEY_POTION_ID, &contents.potion);
+    let mut entries = Vec::new();
+    for effect in &contents.effects {
+        let mut entry = Compound::new();
+        write_string(&mut entry, "id", &effect.id);
+        write_int(&mut entry, "duration", effect.duration);
+        write_int(&mut entry, "amplifier", effect.amplifier);
+        entries.push(Tag::Compound(entry));
+    }
+    data.insert(KEY_POTION_EFFECTS.into(), Tag::List(entries));
+    merge_data(host, level, pos, data);
+}
+
+fn write_string(nbt: &mut Compound, key: &str, value: &str) {
+    nbt.insert(key.into(), Tag::String(value.into()));
+}
+
+fn tick_potion_jar(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+    let pos = event.pos;
+    let fill = read_int(&event.entity.nbt, KEY_POTION_FILL).clamp(0, POTION_JAR_CAPACITY);
+    if read_int(&event.entity.nbt, KEY_POTION_FILL) != fill {
+        write_int(&mut event.entity.nbt, KEY_POTION_FILL, fill);
+    }
+    // `PotionJarTile.updateBlock` shows the same fill steps as the source jar.
+    let step = fill_state(fill, POTION_JAR_CAPACITY);
+    let shown = level_in_place(host)
+        .and_then(|level| level.block_property(&*host, pos, FILL))
+        .and_then(|value| value.parse::<u8>().ok());
+    if shown != Some(step) {
+        host.set_block_property(pos, FILL, &step.to_string());
+    }
+}
+
+/// One right-click on the potion jar (`PotionJar.useItemOn`): a held
+/// potion bottle whose contents the jar can accept adds 100 fill; a
+/// survival hand loses the bottle and gains the glass bottle back, a
+/// creative hand (`hasInfiniteMaterials`) keeps its bottle and gains
+/// nothing, exactly as upstream branches. Anything else passes.
+fn potion_jar_click(
+    host: &mut dyn ServerHost,
+    click: &BlockClick<'_>,
+    held: Option<&ItemStack>,
+) -> Option<InteractionResult> {
+    let level = host.level(click.dimension.key().id())?;
+    let pos = click.pos;
+    if block_id(&*host, level, pos).as_deref() != Some(POTION_JAR) {
+        return None;
+    }
+    let stack = held?;
+    if stack.count() == 0 || stack.item().id(&*host) != "minecraft:potion" {
+        return None;
+    }
+    let incoming = potion_contents_of(&*host, stack)?;
+    if incoming.is_empty() {
+        return None;
+    }
+    let (fill, stored) = potion_jar_state(&*host, level, pos)?;
+    if !potion_can_accept(fill, &stored, &incoming) {
+        return None;
+    }
+    write_potion_jar(
+        host,
+        level,
+        pos,
+        potion_add(fill, POTION_JAR_DRAIN),
+        &incoming,
+    );
+    let creative = host
+        .player(click.player)
+        .and_then(|player| player.has_infinite_materials(&*host))
+        .unwrap_or(false);
+    if !creative {
+        let hand = ItemPlace::PlayerHand {
+            player: click.player,
+            hand: click.hand,
+        };
+        let held_resource = ItemResource::of(stack);
+        let bottle_key = Identifier::parse("minecraft:glass_bottle")
+            .ok()
+            .and_then(|id| host.item_key(&id));
+        host.transaction(|host, tx| {
+            hand.extract(host, tx, &held_resource, 1);
+            if let Some(key) = bottle_key {
+                let bottle = ItemStack::of(key);
+                hand.insert(host, tx, &ItemResource::of(&bottle), 1);
+            }
+            Ok::<(), ()>(())
+        })
+        .ok();
+    }
+    Some(InteractionResult::Success)
+}
+
+/// The contents of a potion stack: its `minecraft:potion_contents`
+/// patch, or the item's default component when the stack carries no
+/// patch (the `food_of` precedent). The registered potion id's own
+/// effects cannot be expanded at this pin (`blocked(Host::potion_effects)`,
+/// gate P4), so only the id and the custom effects are read.
+fn potion_contents_of(host: &dyn Host, stack: &ItemStack) -> Option<PotionContents> {
+    let tag = stack
+        .components()
+        .and_then(|patch| tag_of(patch.as_nbt(), POTION_COMPONENT))
+        .cloned()
+        .or_else(|| host.item_default_component(stack.item(), POTION_COMPONENT))?;
+    let Tag::Compound(contents) = &tag else {
+        return None;
+    };
+    let mut parsed = PotionContents {
+        potion: tag_of(contents, "potion")
+            .and_then(|tag| match tag {
+                Tag::String(value) => Some(value.to_string_lossy()),
+                _ => None,
+            })
+            .unwrap_or_default(),
+        effects: Vec::new(),
+    };
+    if let Some(Tag::List(entries)) = tag_of(contents, "custom_effects") {
+        for entry in entries {
+            if let Tag::Compound(effect) = entry {
+                let id = tag_of(effect, "id").and_then(|tag| match tag {
+                    Tag::String(value) => Some(value.to_string_lossy()),
+                    _ => None,
+                });
+                if let Some(id) = id {
+                    parsed.effects.push(PotionEffect {
+                        id,
+                        duration: tag_of(effect, "duration").and_then(tag_i32).unwrap_or(0),
+                        amplifier: tag_of(effect, "amplifier").and_then(tag_i32).unwrap_or(0),
+                    });
+                }
+            }
+        }
+    }
+    Some(parsed)
 }
 
 /// One intake pass (`VolcanicSourcelinkTile.tick`): the first fuel item
@@ -721,6 +1066,31 @@ fn readout(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> String 
             source.clamp(0, LINK_CAPACITY),
             read_int(&data, KEY_PROGRESS),
         ),
+        ALCHEMICAL => format!(
+            "Alchemical sourcelink at {pos:?}: source={}/{LINK_CAPACITY} t={t}",
+            source.clamp(0, LINK_CAPACITY),
+        ),
+        POTION_JAR => {
+            let fill = read_int(&data, KEY_POTION_FILL).clamp(0, POTION_JAR_CAPACITY);
+            let step = level
+                .block_property(&*host, pos, FILL)
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or_else(|| fill_state(fill, POTION_JAR_CAPACITY));
+            let (_, contents) =
+                potion_jar_state(&*host, level, pos).unwrap_or((fill, PotionContents::default()));
+            format!(
+                "Potion jar at {pos:?}: fill_amount={}/{} fill={} effects={} potion={}",
+                fill,
+                POTION_JAR_CAPACITY,
+                step,
+                contents.effects.len(),
+                if contents.potion.is_empty() {
+                    "-"
+                } else {
+                    &contents.potion
+                }
+            )
+        }
         TURRET => format!(
             "Spell turret at {pos:?}: casts={} spent={} t={t}",
             read_int(&data, KEY_CASTS),
@@ -737,7 +1107,12 @@ fn set_source(
     amount: i32,
 ) -> Option<String> {
     let block = block_id(&*host, level, pos)?;
-    if block != LINK && block != MYCELIAL && block != VOLCANIC && block != JAR {
+    if block != LINK
+        && block != MYCELIAL
+        && block != VOLCANIC
+        && block != ALCHEMICAL
+        && block != JAR
+    {
         return None;
     }
     host.block_entity(level, pos)?;

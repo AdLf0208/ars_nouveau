@@ -190,6 +190,35 @@ bonus items are not carried by this port, so those branches are inert
 stays `blocked(ars_nouveau:arcane_pedestal)`; the random action is not ported
 but `progress` is counted (+1 per fuel).
 
+## 10. Slice 4 findings: the alchemical sourcelink (2026-12-13)
+
+Read at the same upstream commit (`d2d1401cff26fbe7c9a40b063a21aafbdb911496`):
+
+| Upstream file | Behaviour taken |
+|---|---|
+| `common/block/tile/AlchemicalSourcelinkTile.java:22-44` | tick: super (100t push), then every 20t drain 100 from the first `PotionJarTile` within Manhattan 1 of `worldPosition.below(1)` holding >= 100; value below; guard `(source > 0 && canAcceptSource(source)) \|\| getSource() <= 0` |
+| `common/block/tile/AlchemicalSourcelinkTile.java:27-37` | value: 75 base, per effect `duration/50 + amplifier*250 + 150`; distinct > 1 multiplies by `Math.pow(2.1, distinct)` |
+| `common/block/tile/AlchemicalSourcelinkTile.java:46-55` | `findNearbyPotion`: `withinManhattan(below(1), 1, 1, 1)`, first jar with amount >= 100 (no fall-through to a second jar) |
+| `common/block/tile/PotionJarTile.java:81-110,151-157` | jar: capacity 10,000; `canAccept` (valid contents = not water/mundane; empty jar or matching contents that fit); `add` +100/bottle; `remove` clears contents at 0 when unlocked |
+| `common/block/PotionJar.java:73-107` | fill: held potion bottle +100 (survival loses bottle, gains glass bottle); empty by glass bottle / arrows (not ported this slice) |
+| `common/block/AlchemicalSourcelinkBlock.java:41-52` | noOcclusion block, BE = AlchemicalSourcelinkTile |
+| `common/datagen/RecipeDatagen.java:369-374,196-198` | alchemical: shaped gold/source-gem/brewing stand; potion jar: shapeless source jar + abjuration essence (both stand-ins as in slices 1-3) |
+
+Numbers that must not drift: intake period 20 ticks (after the 100-tick push
+in the same tick), search box = Manhattan 1 around the below cell (not the
+inflate-1 AABB the volcanic/mycelial links use), drain = 100 units, value =
+75 + per-effect terms with the 2.1^distinct multiplier. At the Horizon pin
+(`11cd443`) the custom effects are read from the held stack's
+`minecraft:potion_contents` patch (or item default) as raw `Tag`; the
+registered potion's own effects have no resolver
+(`blocked(Host::potion_effects)` in `notes.md`), so a brewed potion drains
+for the 75 base only this slice. Measured in game: one custom strength
+potion (duration 1200, amplifier 0) fills the jar to exactly 100 and drains
+for exactly 249 source (75 + 24 + 150). The potion jar's contents are
+persisted as the parsed effect list in BE NBT, not upstream's
+`PotionContents` codec under `potionData` (deviation recorded in the gate
+log P2); its `fill` block state follows the source jar's steps.
+
 ## Upstream defects fixed
 
 - **Volcanic progress double-count** (`VolcanicSourcelinkTile.java:34-35,62,84`):
