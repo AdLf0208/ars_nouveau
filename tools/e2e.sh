@@ -62,6 +62,16 @@
 #     and the next push lands exactly 600 (9,400 -> 10,000).
 #  S  vitalic far differential: killing the far baby 20 blocks from the
 #     second link credits nothing (sphere 15; second jar stays 0).
+#  T  pedestal food: one bread placed (survival, one leaves the hand) on an
+#     arcane pedestal beside the mycelial link is consumed by its %40 pass
+#     and its jar rises by exactly 91; the slot empties. The link is staged
+#     full while the slot is asserted, then zeroed (slice-5 M-leg pattern).
+#  U  pedestal fuel + wrong-item differential: a bread on the volcanic
+#     link's pedestal credits nothing and stays (volcanic ignores food);
+#     taken back empty-handed, a coal placed there is consumed and its jar
+#     rises by exactly 133.
+#  V  pedestal out of cube: a bread on a pedestal at dx=2 from a mycelial
+#     link (outside the surrounding 3x3x3) credits nothing; jar 0, slot kept.
 # SELFTEST=1 flips A's assertion (jar must read 0) -> FAIL + EXIT:1.
 # CONTROL=1 (with CONTROL_GAME from launcher-game.sh env) first launches the
 # unmodded game: the jar id and the `/arsnouveau` command must be unknown there.
@@ -96,6 +106,7 @@ VOLCANIC=ars_nouveau:volcanic_sourcelink
 ALCHEMICAL=ars_nouveau:alchemical_sourcelink
 VITALIC=ars_nouveau:vitalic_sourcelink
 POTIONJAR=ars_nouveau:potion_jar
+PEDESTAL=ars_nouveau:arcane_pedestal
 JAR=ars_nouveau:source_jar
 TURRET=ars_nouveau:basic_spell_turret
 BREAD_VALUE=91
@@ -106,7 +117,7 @@ VITALIC_DEATH_VALUE=200
 VITALIC_BREEDING_VALUE=600
 FLOOR=100
 Y=$((FLOOR + 1))
-SOURCE=0 MATURE=0 CASTS=0 SPENT=0 T=0 JAR_FILL=0 PROGRESS=0 FILL_AMOUNT= EFFECTS=
+SOURCE=0 MATURE=0 CASTS=0 SPENT=0 T=0 JAR_FILL=0 PROGRESS=0 FILL_AMOUNT= EFFECTS= ITEM= PCOUNT=
 
 [ -x "$CTL" ] || { echo "missing horizon-ctl: $CTL" >&2; exit 1; }
 [ -n "$GAME" ] && [ -x "$GAME" ] || { echo "GAME unset/missing: run launcher-game.sh build + env first" >&2; echo "EXIT:1"; exit 1; }
@@ -196,10 +207,14 @@ info() { # info X Y Z
     say "arsnouveau info $1 $2 $3"
     INFO_LINE=$(wait_line "$pat" "$before")
     [ -n "$INFO_LINE" ] || fail "no /arsnouveau info reply for $1 $2 $3"
-    for pair in SOURCE:source MATURE:mature CASTS:casts SPENT:spent JAR_FILL:fill PROGRESS:progress FILL_AMOUNT:fill_amount EFFECTS:effects T:t; do
+    for pair in SOURCE:source MATURE:mature CASTS:casts SPENT:spent JAR_FILL:fill PROGRESS:progress FILL_AMOUNT:fill_amount EFFECTS:effects PCOUNT:count T:t; do
         value=$(field_of "${pair#*:}")
         [ -z "$value" ] || printf -v "${pair%%:*}" '%s' "$value"
     done
+    # item= carries an id (minecraft:bread), which field_of's numeric
+    # [-0-9]* capture cannot read; parse it as a bare non-space token.
+    ITEM=$(sed -n 's/.* item=\([^ ]*\).*/\1/p' <<<"$INFO_LINE" | head -1)
+    [ -n "$ITEM" ] || ITEM=none
     echo "  $INFO_LINE" >&2
 }
 
@@ -841,6 +856,159 @@ jar_source 255 $Y -34
 [ "$SOURCE" = 0 ] || fail "the far death raised the far jar to $SOURCE, expected 0 (sphere 15)"
 echo "  death 20 blocks away: far link source=0, jar=0 (inert, outside sphere 15)"
 
+echo "== T/U/V: the arcane pedestal feeds the link beside it, nothing else =="
+# Stations: T mycelial link (290,101,-36), jar (291,101,-36), pedestal
+# (289,101,-36) west of the link. U volcanic link (288,101,-30), jar
+# (289,101,-30), pedestal (287,101,-30). V mycelial link (252,101,-18),
+# jar (253,101,-18), pedestal (254,101,-18) at dx=2 - outside the cube.
+# The player stands in each station's chunk (slice-3 lesson).
+# T sits at the far corner deliberately (fail1: the first T spot's jar was
+# within Manhattan 10 of station E's turret (258,101,6), which draws jars
+# in sorted order - ambient-mob casts drained the pushed 91 before the
+# read). (291,-36) is >10 from every turret and >5 from every other
+# link's push box, so nothing else can take from or give to its jar.
+ctl command "execute in minecraft:the_end run setblock 290 $Y -36 $MYCELIAL" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 291 $Y -36 $JAR" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 289 $Y -36 $PEDESTAL" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 288 $Y -30 $VOLCANIC" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 289 $Y -30 $JAR" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 287 $Y -30 $PEDESTAL" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 252 $Y -18 $MYCELIAL" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 253 $Y -18 $JAR" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 254 $Y -18 $PEDESTAL" >/dev/null
+ctl wait 8 >/dev/null
+case "$(block_state 289 "$Y" -36)" in "$PEDESTAL"*) ;; *) fail "the pedestal did not place: $(block_state 289 "$Y" -36)" ;; esac
+
+# Place/take run in SURVIVAL: upstream placement removes the item from the
+# selected slot, while a creative hand at this pin gives without losing
+# (gate S2) - the inventory counts below prove the hand side exactly.
+ctl command "gamemode survival @s" >/dev/null
+ctl wait 5 >/dev/null
+
+inv_count() { ctl inventory | jq -r --arg i "$1" '.counts[$i] // 0'; }
+
+pedestal_place() { # pedestal_place ITEM PX PY PZ BX BZ FACE — give 1 in survival, verify held, aim, interact (no sneak)
+    ctl command "clear @s" >/dev/null
+    ctl command "give @s $1 1" >/dev/null
+    ctl wait 5 >/dev/null
+    local held=""
+    for _ in 1 2 3 4 5; do
+        ctl select "$1" >/dev/null
+        ctl wait 3 >/dev/null
+        held=$(ctl inventory | jq -r '.held.item // empty')
+        [ "$held" = "$1" ] && break
+    done
+    [ "$held" = "$1" ] || fail "the $1 select never held (held=${held:-none})"
+    ctl command "execute in minecraft:the_end run tp @s $2 $3 $4" >/dev/null
+    ctl wait 5 >/dev/null
+    ctl look-at-block "$5" "$Y" "$6" "$7" >/dev/null 2>&1 || true
+    ctl wait 2 >/dev/null
+    ctl interact "$5" "$Y" "$6" "$7" >/dev/null
+    ctl wait 6 >/dev/null
+}
+
+pedestal_take() { # pedestal_take PX PY PZ BX BZ FACE — empty hand, interact; the stack spawns at the player
+    ctl command "execute in minecraft:the_end run tp @s $1 $2 $3" >/dev/null
+    ctl command "clear @s" >/dev/null
+    ctl wait 5 >/dev/null
+    local held
+    held=$(ctl inventory | jq -r '.held.item // empty')
+    [ -z "$held" ] || fail "the hand was not empty before take-back (held=$held)"
+    ctl look-at-block "$4" "$Y" "$5" "$6" >/dev/null 2>&1 || true
+    ctl wait 2 >/dev/null
+    ctl interact "$4" "$Y" "$5" "$6" >/dev/null
+    ctl wait 8 >/dev/null
+}
+
+echo "== T: one bread on a pedestal beside the mycelial link is worth exactly 91 =="
+# Stage the intake off while the slot is asserted (jar full so no push can
+# move anything, link full so the upstream %40 gate refuses; probe-measured:
+# a full link beside an empty jar pushes 10,000 before the zeroing), then
+# zero link first, jar second, for the real consume (slice-5 M pattern).
+set_source 291 $Y -36 10000
+set_source 290 $Y -36 20000
+pedestal_place minecraft:bread 287.5 $Y -35.5 289 -36 west
+info 289 $Y -36
+[ "${ITEM:-x}" = "minecraft:bread" ] || fail "the pedestal holds item=${ITEM:-none}, expected minecraft:bread after placement"
+[ "${PCOUNT:-x}" = 1 ] || fail "the pedestal holds count=${PCOUNT:-none}, expected exactly 1"
+[ "$(inv_count minecraft:bread)" = 0 ] || fail "placing left bread in the survival hand, expected exactly one taken"
+set_source 290 $Y -36 0
+set_source 291 $Y -36 0
+ctl wait 220 >/dev/null
+info 290 $Y -36
+[ "${SOURCE:-x}" = 0 ] || fail "the mycelial link still holds $SOURCE after the push cycles"
+[ "${PROGRESS:-x}" = 1 ] || fail "mycelial pedestal progress is ${PROGRESS:-none}, expected 1 for one bread"
+jar_source 291 $Y -36
+[ "$SOURCE" = "$BREAD_VALUE" ] \
+    || fail "one pedestal bread raised the jar to $SOURCE, expected exactly $BREAD_VALUE (11*5 + (int)(30*0.6*2))"
+info 289 $Y -36
+[ "${ITEM:-x}" = none ] || fail "the pedestal still holds item=${ITEM:-none} after the consume, expected none"
+[ "${PCOUNT:-x}" = 0 ] || fail "the pedestal still holds count=${PCOUNT:-none} after the consume, expected 0"
+echo "  1 pedestal bread: hand 1 -> 0, slot bread x1 -> empty, jar 0 -> $BREAD_VALUE (exactly $BREAD_VALUE)"
+
+echo "== U: bread on the volcanic pedestal credits nothing; coal credits exactly 133 =="
+pedestal_place minecraft:bread 285.5 $Y -29.5 287 -30 west
+info 287 $Y -30
+[ "${ITEM:-x}" = "minecraft:bread" ] || fail "the volcanic pedestal holds item=${ITEM:-none}, expected minecraft:bread"
+[ "${PCOUNT:-x}" = 1 ] || fail "the volcanic pedestal holds count=${PCOUNT:-none}, expected exactly 1"
+ctl wait 220 >/dev/null
+info 288 $Y -30
+[ "${SOURCE:-x}" = 0 ] || fail "the volcanic link holds $SOURCE source from a pedestal bread"
+[ "${PROGRESS:-x}" = 0 ] || fail "a pedestal bread advanced volcanic progress to ${PROGRESS:-none}"
+jar_source 289 $Y -30
+[ "$SOURCE" = 0 ] || fail "a pedestal bread raised the volcanic jar to $SOURCE, expected 0 (volcanic burns fuel, not food)"
+info 287 $Y -30
+[ "${ITEM:-x}" = "minecraft:bread" ] || fail "the pedestal bread vanished (item=${ITEM:-none}), expected it kept"
+[ "${PCOUNT:-x}" = 1 ] || fail "the pedestal bread count is ${PCOUNT:-none}, expected still 1"
+echo "  bread on the volcanic pedestal: link source=0 progress=0, jar=0, slot keeps bread x1 (differential vs T)"
+pedestal_take 285.5 $Y -29.5 287 -30 west
+info 287 $Y -30
+[ "${ITEM:-x}" = none ] || fail "take-back left item=${ITEM:-none} on the pedestal, expected none"
+[ "${PCOUNT:-x}" = 0 ] || fail "take-back left count=${PCOUNT:-none} on the pedestal, expected 0"
+TAKE_OK=""
+for _ in $(seq 1 10); do
+    [ "$(inv_count minecraft:bread)" -ge 1 ] && { TAKE_OK=yes; break; }
+    ctl wait 5 >/dev/null
+done
+[ -n "$TAKE_OK" ] || fail "take-back spawned no bread the player could pick up (inventory bread=$(inv_count minecraft:bread))"
+echo "  empty-hand take-back: slot empty, the bread came back to the survival inventory"
+set_source 289 $Y -30 10000
+set_source 288 $Y -30 20000
+pedestal_place minecraft:coal 285.5 $Y -29.5 287 -30 west
+info 287 $Y -30
+[ "${ITEM:-x}" = "minecraft:coal" ] || fail "the pedestal holds item=${ITEM:-none}, expected minecraft:coal after placement"
+[ "${PCOUNT:-x}" = 1 ] || fail "the pedestal holds count=${PCOUNT:-none}, expected exactly 1"
+[ "$(inv_count minecraft:coal)" = 0 ] || fail "placing left coal in the survival hand, expected exactly one taken"
+set_source 288 $Y -30 0
+set_source 289 $Y -30 0
+ctl wait 220 >/dev/null
+info 288 $Y -30
+[ "${SOURCE:-x}" = 0 ] || fail "the volcanic link still holds $SOURCE after the push cycles"
+[ "${PROGRESS:-x}" = 1 ] || fail "volcanic pedestal progress is ${PROGRESS:-none}, expected 1 for one coal"
+jar_source 289 $Y -30
+[ "$SOURCE" = "$COAL_VALUE" ] \
+    || fail "one pedestal coal raised the jar to $SOURCE, expected exactly $COAL_VALUE (1600/12)"
+info 287 $Y -30
+[ "${ITEM:-x}" = none ] || fail "the pedestal still holds item=${ITEM:-none} after the coal, expected none"
+echo "  1 pedestal coal: slot coal x1 -> empty, jar 0 -> $COAL_VALUE (exactly $COAL_VALUE)"
+
+echo "== V: a pedestal at dx=2 from the mycelial link credits nothing (outside the cube) =="
+pedestal_place minecraft:bread 255.5 $Y -17.5 254 -18 east
+info 254 $Y -18
+[ "${ITEM:-x}" = "minecraft:bread" ] || fail "the outside pedestal holds item=${ITEM:-none}, expected minecraft:bread"
+ctl wait 220 >/dev/null
+info 252 $Y -18
+[ "${SOURCE:-x}" = 0 ] || fail "the mycelial link holds $SOURCE source from an outside pedestal"
+[ "${PROGRESS:-x}" = 0 ] || fail "an outside pedestal advanced mycelial progress to ${PROGRESS:-none}"
+jar_source 253 $Y -18
+[ "$SOURCE" = 0 ] || fail "an outside pedestal raised the jar to $SOURCE, expected 0 (outside the 3x3x3)"
+info 254 $Y -18
+[ "${ITEM:-x}" = "minecraft:bread" ] || fail "the outside pedestal bread vanished (item=${ITEM:-none}), expected it kept"
+[ "${PCOUNT:-x}" = 1 ] || fail "the outside pedestal count is ${PCOUNT:-none}, expected still 1"
+echo "  pedestal at dx=2: link source=0 progress=0, jar=0, slot keeps bread x1 (inert, outside the cube)"
+ctl command "gamemode creative @s" >/dev/null
+ctl wait 3 >/dev/null
+
 echo "== F: every carried recipe crafts in a real crafting table =="
 rejected=""
 if [ -f "$HORIZON_HOME/logs/latest.log" ]; then
@@ -861,4 +1029,4 @@ ctl wait 3
 [ -z "$rejected" ] || fail "the server rejected a carried recipe ingredient (see lines above)"
 echo "  no recipe ingredient was rejected at load"
 
-echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, the crop-fed loop's turret casts, eating bread credits no mycelial source while one dropped bread raises its jar by exactly 91 and a bread 20 blocks away is inert, one dropped coal raises a volcanic jar by exactly 133 while a coal 20 blocks away and a bread beside the link credit nothing, one strength potion bottle filling the potion jar below the alchemical link drains to raise its jar by exactly 249 while a refused water potion and an out-of-reach filled jar credit nothing, one baby pig aged by the vitalic link raises its jar by exactly 10 while a baby 20 blocks away and the same pig grown credit nothing, a death beside the vitalic link raises its jar by exactly 200 and a breeding beside it by exactly 600 while a death 20 blocks away credits nothing, and all eight carried recipes craft in a real crafting table with no rejected ingredient"
+echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, the crop-fed loop's turret casts, eating bread credits no mycelial source while one dropped bread raises its jar by exactly 91 and a bread 20 blocks away is inert, one dropped coal raises a volcanic jar by exactly 133 while a coal 20 blocks away and a bread beside the link credit nothing, one strength potion bottle filling the potion jar below the alchemical link drains to raise its jar by exactly 249 while a refused water potion and an out-of-reach filled jar credit nothing, one baby pig aged by the vitalic link raises its jar by exactly 10 while a baby 20 blocks away and the same pig grown credit nothing, a death beside the vitalic link raises its jar by exactly 200 and a breeding beside it by exactly 600 while a death 20 blocks away credits nothing, one bread on an arcane pedestal beside the mycelial link raises its jar by exactly 91 and one coal on the volcanic link's pedestal by exactly 133 while a bread there and a bread on a pedestal outside the 3x3x3 credit nothing, and all nine carried recipes craft in a real crafting table with no rejected ingredient"

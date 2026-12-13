@@ -248,6 +248,32 @@ remaining blocked rows are the arcane pedestal intake
 (`blocked(ars_nouveau:arcane_pedestal)`), the volcanic bonus items, and
 the registered-potion expansion (`blocked(Host::potion_effects)`).
 
+## 12. Slice 6 findings: the arcane pedestal (2026-12-13)
+
+Read at the same upstream commit (`d2d1401cff26fbe7c9a40b063a21aafbdb911496`):
+
+| Upstream file | Behaviour taken |
+|---|---|
+| `common/block/tile/ArcanePedestalTile.java:15-48` + `common/block/tile/SingleItemTile.java` | the tile is a plain 1-slot `Container` (`itemStack` saved stack, `getItem(0)`/`removeItem`/`setItem`); NO tick, NO intake of its own. Any credit is computed by the consuming link |
+| `common/block/tile/SourcelinkTile.java:57-65` | `getSurroundingPedestals`: the closed 3x3x3 cube (`betweenClosed(below.east.north, above.west.south)`) filtered to pedestal tiles - Chebyshev <= 1 |
+| `common/block/tile/MycelialSourcelinkTile.java:50-60` | after the dropped-food loop, EACH surrounding pedestal with `getSourceValue(slot) > 0` credits the food formula, then `removeItem(0,1)` + `setItem(0, craftingRemainder)`; no break, no room re-check (store clamps) |
+| `common/block/tile/VolcanicSourcelinkTile.java:47-57,61-87` | after the dropped scan (which RETURNs on a consume), each surrounding pedestal with value > 0 that fits whole or from empty credits `burnTime/12`, slot := remainder; NO return after a pedestal consume. Progress double-call defect as in slice 3 - credited once here |
+| `common/block/ArcanePedestal.java:47-65,68-74,141-161` | main-hand `useItemOn`: empty hand takes the stack back as an item entity at the player; held item pops the old stack at the player and takes exactly 1 from the selected slot; breaking drops the held stack. Analog signal 15 / `hasSignal` and facing/waterlogged states are render/redstone only - not ported |
+| `setup/registry/BlockRegistry.java:343,345` | `ARCANE_PEDESTAL` block+item and its tile type (shared upstream with the arcane platform - the platform is not carried here) |
+| `common/datagen/RecipeDatagen.java:76-79` | shaped `xzx/yxy/yxy`: sourcestone (stone stand-in), `c:nuggets/gold` (gold ingot stand-in), source gem (amethyst stand-in) |
+
+Numbers that must not drift: the pedestal pass runs inside the links' own
+intake passes (%40 mycelial after dropped food, %20 volcanic after dropped
+fuel with no dropped consume), the scan cube is Chebyshev <= 1 around the
+link, and the values are the links' own (bread 91, coal 133 - PROPERTIES of
+the slot item, read at the pin through `food_of`/`item_burn_time` from the
+stored item key, never off a dropped entity). The slot item's crafting
+remainder replaces the slot on consume (`Host::item_crafting_remainder`);
+stack components of a placed item are not preserved (parsed id+count slot,
+the slice-4 potion-jar storage deviation). At the Horizon pin the place
+extract runs in survival: a creative hand's `ItemAccess.extract` gives
+without losing, unlike upstream's unconditional `Inventory.removeItem`.
+
 ## Upstream defects fixed
 
 - **Volcanic progress double-count** (`VolcanicSourcelinkTile.java:34-35,62,84`):

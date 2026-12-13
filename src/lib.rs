@@ -1,4 +1,4 @@
-//! Ars Nouveau for Horizon — the source loop as one `impl Hooks` and eight
+//! Ars Nouveau for Horizon — the source loop as one `impl Hooks` and nine
 //! block-entity Parts.
 //!
 //! Migrated from the retired `.hnmod` bundle (pin `1d63e0a`) to the flat native `.hmod` at
@@ -21,8 +21,13 @@
 //! (the age written through the entity's saved `Age` key, there being no
 //! typed age setter at the pin), a breeding event credits the first
 //! in-range link 600 and a death 200 (the upstream event queue, sphere 15),
-//! and it pushes to a jar on the same 100-tick cycle. The
-//! pure rules are [`runtime`], unit-tested by
+//! and it pushes to a jar on the same 100-tick cycle. Slice 6 adds the
+//! arcane pedestal: a one-item holder block with no tick of its own; the
+//! mycelial link (%40, after its dropped food) and the volcanic link (%20,
+//! after its dropped fuel) consume a positive food/fuel stack on each
+//! pedestal in the surrounding 3x3x3 (bread = 91, coal = 133, the crafting
+//! remainder taking the slot), and a pedestal outside that cube is never
+//! read. The pure rules are [`runtime`], unit-tested by
 //! `cargo test` alone; this file is only the game glue.
 //!
 //! Gate at `11cd443` (see `notes.md`, migration section): BE Parts
@@ -40,10 +45,10 @@ use std::sync::LazyLock;
 use mod_api::{
     self, BabyEntitySpawnEvent, BlockClick, BlockEntityEvent, BlockEntityPart,
     BlockEntityTickEvent, BlockEntityTickReply, BlockEntityTicksEvent, BlockPart, Command,
-    CommandArgumentValue, Compound, Flow, Hooks, Host, HostTransaction, Identifier,
+    CommandArgumentValue, Compound, Flow, Hand, Hooks, Host, HostSide, HostTransaction, Identifier,
     InteractionResult, ItemPlace, ItemResource, ItemStack, LevelRef, LevelSide, LivingDeathEvent,
-    RegisterCommandsEvent, Registrar, RegistrationContext, RunModCommandEvent, ServerHost, Tag,
-    Text, UseItemOnEvent,
+    OnDestroyedByPlayerEvent, RegisterCommandsEvent, Registrar, RegistrationContext,
+    RightClickBlockEvent, RunModCommandEvent, ServerHost, Tag, Text, UseItemOnEvent,
 };
 use runtime::{
     CAST_COST, CAST_DAMAGE, JAR_CAPACITY, LINK_CAPACITY, LINK_RANGE, Mob, POTION_JAR_CAPACITY,
@@ -51,10 +56,10 @@ use runtime::{
     VITALIC_BABY_SOURCE, VITALIC_BREEDING_SOURCE, VITALIC_DEATH_SOURCE, VITALIC_RANGE,
     alchemical_accepts, alchemical_intake_due, cast_target, crop_max_age, event_in_range,
     field_source, fill_state, food_progress, food_source, fuel_progress, fuel_source, intake_due,
-    is_magic_food, is_mature_crop, offsets_within, potion_add, potion_can_accept, potion_jar_ready,
-    potion_remove, potion_source, push_due, push_target, saturation_modifier, take_across,
-    transfer, vitalic_age_step, vitalic_blacklisted, vitalic_can_accept, vitalic_intake_due,
-    volcanic_intake_due, within_manhattan,
+    is_magic_food, is_mature_crop, offsets_within, pedestal_after_consume, pedestal_positions,
+    potion_add, potion_can_accept, potion_jar_ready, potion_remove, potion_source, push_due,
+    push_target, saturation_modifier, take_across, transfer, vitalic_age_step, vitalic_blacklisted,
+    vitalic_can_accept, vitalic_intake_due, volcanic_intake_due, within_manhattan,
 };
 
 /// The agronomic sourcelink (`BlockRegistry.AGRONOMIC_SOURCELINK`).
@@ -73,6 +78,9 @@ const POTION_JAR: &str = "ars_nouveau:potion_jar";
 const JAR: &str = "ars_nouveau:source_jar";
 /// The basic spell turret (`BlockRegistry.BASIC_SPELL_TURRET`).
 const TURRET: &str = "ars_nouveau:basic_spell_turret";
+/// The arcane pedestal (`BlockRegistry.ARCANE_PEDESTAL`): the one-slot
+/// holder the mycelial and volcanic links feed from.
+const PEDESTAL: &str = "ars_nouveau:arcane_pedestal";
 
 /// Block entity type names (this mod's namespace, one per block).
 const LINK_TYPE: &str = "agronomic_sourcelink";
@@ -83,6 +91,7 @@ const VITALIC_TYPE: &str = "vitalic_sourcelink";
 const POTION_JAR_TYPE: &str = "potion_jar";
 const JAR_TYPE: &str = "source_jar";
 const TURRET_TYPE: &str = "basic_spell_turret";
+const PEDESTAL_TYPE: &str = "arcane_pedestal";
 
 /// Upstream's saved key (`AbstractSourceMachine.SOURCE_TAG`).
 const KEY_SOURCE: &str = "source";
@@ -106,6 +115,10 @@ const KEY_POTION_EFFECTS: &str = "potion_effects";
 const POTION_COMPONENT: &str = "minecraft:potion_contents";
 /// The jar's block-state property (`SourceJar.fill`, 0..=11).
 const FILL: &str = "fill";
+/// The pedestal slot's saved keys (this port's parsed form of upstream's
+/// `itemStack` stack, gate P0): the item id, empty for none, and its count.
+const KEY_PEDESTAL_ITEM: &str = "pedestal_item";
+const KEY_PEDESTAL_COUNT: &str = "pedestal_count";
 
 /// The field offsets a link samples (`LINK_RANGE`'s sphere), computed once.
 static FIELD: LazyLock<Vec<[i32; 3]>> = LazyLock::new(|| offsets_within(LINK_RANGE));
@@ -115,7 +128,7 @@ struct Mod;
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
-    /// Declare the eight block entity types and their Parts.
+    /// Declare the nine block entity types and their Parts.
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
         let link = r.block_entity_type(LINK_TYPE).blocks(&[LINK]).build();
         let _ = r.block_entity_part(&link, LinkPart);
@@ -145,6 +158,11 @@ impl Hooks for Mod {
         let _ = r.block_entity_part(&jar, JarPart);
         let turret = r.block_entity_type(TURRET_TYPE).blocks(&[TURRET]).build();
         let _ = r.block_entity_part(&turret, TurretPart);
+        let pedestal = r
+            .block_entity_type(PEDESTAL_TYPE)
+            .blocks(&[PEDESTAL])
+            .build();
+        let _ = r.block_entity_part(&pedestal, PedestalPart);
     }
 
     /// `/arsnouveau info|source <pos> ...` (slice 1's harness surface, kept verbatim).
@@ -221,6 +239,24 @@ impl Hooks for Mod {
             credit_vitalic_event(host, event.entity, VITALIC_DEATH_SOURCE);
         }
         Flow::Continue
+    }
+
+    /// An empty main hand right-clicking a pedestal takes its item back
+    /// (`ArcanePedestal.useItemOn`'s empty-hand branch). This branch lives
+    /// here, not in the pedestal Part's `use_item_on`, because the Part is
+    /// a replace hook whose empty-hand answer is the template's
+    /// `useWithoutItem` (gate S2); `right_click_block` fires before block
+    /// use for every hand, empty included. Non-empty clicks fall through
+    /// to the Part untouched, so the two branches never both act.
+    fn right_click_block(&self, host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {
+        let HostSide::Server(host) = host else {
+            return Flow::Continue;
+        };
+        if event.cancelled || !pedestal_take_back(host, event.click) {
+            return Flow::Continue;
+        }
+        *event.cancellation_result = InteractionResult::Success;
+        Flow::Cancel
     }
 }
 
@@ -416,6 +452,61 @@ impl BlockEntityPart for TurretPart {
     }
 }
 
+/// The arcane pedestal: a one-slot holder with no intake tick of its own
+/// (upstream `ArcanePedestalTile` is a plain `Container`); the mycelial and
+/// volcanic links read the slot on their own intake passes. A held item
+/// right-click places one item (popping any old stack at the player), and
+/// breaking it drops the held stack (`ArcanePedestal.useItemOn` /
+/// `playerWillDestroy`).
+struct PedestalPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for PedestalPart {
+    fn use_item_on(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseItemOnEvent<'_>,
+    ) -> Option<InteractionResult> {
+        pedestal_click(host, event.click, event.click.stack)
+    }
+
+    fn on_destroyed_by_player(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut OnDestroyedByPlayerEvent<'_>,
+    ) -> Option<bool> {
+        let pos = event.pos;
+        if let Some(level) = level_in_place(host) {
+            let (id, count) = pedestal_state(&*host, level, pos);
+            if count > 0 {
+                let centre = [
+                    f64::from(pos[0]) + 0.5,
+                    f64::from(pos[1]) + 0.5,
+                    f64::from(pos[2]) + 0.5,
+                ];
+                spawn_pedestal_stack(host, level, centre, &id, count);
+            }
+        }
+        // The break itself is unchanged: the pedestal drops as its loot says.
+        None
+    }
+}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for PedestalPart {
+    fn block_entity(&self, _: LevelSide, _: &mut BlockEntityEvent<'_>) -> Option<Compound> {
+        Some(Compound::new())
+    }
+
+    fn block_entity_ticks(&self, _: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        event.ticks = true;
+    }
+
+    fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        tick_pedestal(host, event);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Ticks
 // ---------------------------------------------------------------------------
@@ -476,6 +567,8 @@ fn tick_mycelial(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>
     }
     if intake_due(game_time) && link.room() > 0 {
         progress = feed_link(host, level, pos, &mut link, progress);
+        // Upstream then reads the surrounding pedestals in the same pass.
+        progress = feed_pedestals(host, level, pos, &mut link, progress);
     }
     let mut changed = false;
     if read_int(&event.entity.nbt, KEY_SOURCE) != link.source() {
@@ -506,7 +599,13 @@ fn tick_volcanic(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>
         push_to_jar(host, level, pos, &mut link);
     }
     if volcanic_intake_due(game_time) && link.room() > 0 {
-        progress = burn_fuel(host, level, pos, &mut link, progress);
+        let (next, consumed) = burn_fuel(host, level, pos, &mut link, progress);
+        progress = next;
+        // Upstream returns after one dropped consume, so the pedestals are
+        // read only when no dropped fuel was taken this pass.
+        if !consumed {
+            progress = burn_pedestal_fuel(host, level, pos, &mut link, progress);
+        }
     }
     let mut changed = false;
     if read_int(&event.entity.nbt, KEY_SOURCE) != link.source() {
@@ -929,14 +1028,16 @@ fn potion_contents_of(host: &dyn Host, stack: &ItemStack) -> Option<PotionConten
 /// would not fit is skipped while the link holds source (canConsumeEntireItem).
 /// The crafting remainder (a lava bucket's bucket) is not returned: same
 /// recorded gap as the mycelial link; coal has no remainder. Answers the new
-/// progress (+1 per fuel burned, credited once - see runtime::fuel_progress).
+/// progress (+1 per fuel burned, credited once - see runtime::fuel_progress)
+/// and whether an item was consumed (upstream returns after one, so the
+/// pedestal pass runs only when this answers false).
 fn burn_fuel(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: [i32; 3],
     link: &mut Store,
     mut progress: i32,
-) -> i32 {
+) -> (i32, bool) {
     let min = [
         f64::from(pos[0] - 1),
         f64::from(pos[1] - 1),
@@ -948,7 +1049,7 @@ fn burn_fuel(
         f64::from(pos[2] + 2),
     ];
     let Some(entities) = level.entities_in(&*host, min, max) else {
-        return progress;
+        return (progress, false);
     };
     for entity in entities {
         if link.room() <= 0 {
@@ -975,10 +1076,10 @@ fn burn_fuel(
         if consumed {
             link.insert(value);
             progress = progress.saturating_add(fuel_progress());
-            return progress;
+            return (progress, true);
         }
     }
-    progress
+    (progress, false)
 }
 
 /// One intake pass (`MycelialSourcelinkTile.tick`): every food item entity in
@@ -1031,6 +1132,253 @@ fn feed_link(
         }
     }
     progress
+}
+
+/// The pedestal's own tick only sanitizes its slot (upstream's tile never
+/// ticks): a negative count, or a count with no item, reads as empty.
+fn tick_pedestal(_host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+    let id_empty = match tag_of(&event.entity.nbt, KEY_PEDESTAL_ITEM) {
+        Some(Tag::String(value)) => value.to_string_lossy().is_empty(),
+        _ => true,
+    };
+    let count = read_int(&event.entity.nbt, KEY_PEDESTAL_COUNT);
+    if count < 0 || (id_empty && count != 0) {
+        write_int(&mut event.entity.nbt, KEY_PEDESTAL_COUNT, 0);
+    } else {
+        *event.reply = BlockEntityTickReply::Unchanged;
+    }
+}
+
+/// `(item id, count)` of the pedestal slot at `pos`, `("", 0)` when empty
+/// or unreadable.
+fn pedestal_state(host: &dyn Host, level: LevelRef, pos: [i32; 3]) -> (String, i32) {
+    let Some(data) = host.block_entity(level, pos).and_then(|e| e.data(host)) else {
+        return (String::new(), 0);
+    };
+    let id = match tag_of(&data, KEY_PEDESTAL_ITEM) {
+        Some(Tag::String(value)) => value.to_string_lossy(),
+        _ => String::new(),
+    };
+    let count = read_int(&data, KEY_PEDESTAL_COUNT);
+    if id.is_empty() {
+        (String::new(), 0)
+    } else {
+        (id, count.max(0))
+    }
+}
+
+/// Writes the pedestal slot at `pos` through its block entity.
+fn write_pedestal(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], id: &str, count: i32) {
+    let mut data = Compound::new();
+    write_string(&mut data, KEY_PEDESTAL_ITEM, id);
+    write_int(&mut data, KEY_PEDESTAL_COUNT, count.max(0));
+    merge_data(host, level, pos, data);
+}
+
+/// A plain stack of `count` of item `id`, `None` for an empty slot, a
+/// non-positive count, or an unknown item.
+fn stack_of(host: &dyn Host, id: &str, count: i32) -> Option<ItemStack> {
+    if id.is_empty() || count <= 0 {
+        return None;
+    }
+    let key = host.item_key(&Identifier::parse(id).ok()?)?;
+    ItemStack::new(key, u32::try_from(count).ok()?)
+}
+
+/// Spawns the pedestal stack as an item entity at `at` with no pickup delay
+/// (upstream's `new ItemEntity(level, x, y, z, stack)`); false when the
+/// stack cannot be built or spawned, so a caller never loses it silently.
+fn spawn_pedestal_stack(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    at: [f64; 3],
+    id: &str,
+    count: i32,
+) -> bool {
+    let Some(stack) = stack_of(&*host, id, count) else {
+        return false;
+    };
+    matches!(
+        level.spawn_item(host, at[0], at[1], at[2], stack, 0),
+        Ok(Some(_))
+    )
+}
+
+/// Consumes one item from the pedestal slot at `pos` the way the links'
+/// pedestal loops leave it upstream: `removeItem(0, 1)`, then the slot
+/// becomes the crafting remainder (which replaces the stack wholesale).
+fn consume_pedestal_slot(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    id: &str,
+    count: i32,
+) {
+    let remainder = stack_of(&*host, id, 1)
+        .and_then(|one| host.item_crafting_remainder(&one))
+        .map(|stack| stack.item().id(&*host));
+    let (next_id, next_count) = pedestal_after_consume(id, count, remainder.as_deref());
+    write_pedestal(host, level, pos, &next_id, next_count);
+}
+
+/// The pedestal blocks in `pos`'s surrounding 3x3x3
+/// (`SourcelinkTile.getSurroundingPedestals`), in ascending position order.
+fn surrounding_pedestals(host: &dyn Host, level: LevelRef, pos: [i32; 3]) -> Vec<[i32; 3]> {
+    pedestal_positions(pos)
+        .into_iter()
+        .filter(|cell| block_id(host, level, *cell).as_deref() == Some(PEDESTAL))
+        .collect()
+}
+
+/// One pedestal pass for the mycelial link (`MycelialSourcelinkTile.tick`'s
+/// pedestal loop): every surrounding pedestal holding a positive-value food
+/// loses one item and credits its `getSourceValue`. No room re-check inside
+/// the loop upstream - the store clamps - so none here either. Answers the
+/// new progress.
+fn feed_pedestals(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    link: &mut Store,
+    mut progress: i32,
+) -> i32 {
+    for cell in surrounding_pedestals(&*host, level, pos) {
+        let (id, count) = pedestal_state(&*host, level, cell);
+        if count <= 0 {
+            continue;
+        }
+        let Some(key) = stack_of(&*host, &id, 1).map(|stack| stack.item()) else {
+            continue;
+        };
+        let Some((nutrition, modifier)) = food_of(&*host, key) else {
+            continue;
+        };
+        let magic = is_magic_food(&id);
+        let value = food_source(nutrition, modifier, magic);
+        if value <= 0 {
+            continue;
+        }
+        consume_pedestal_slot(host, level, cell, &id, count);
+        link.insert(value);
+        progress = progress.saturating_add(food_progress(magic));
+    }
+    progress
+}
+
+/// One pedestal pass for the volcanic link (`VolcanicSourcelinkTile.tick`'s
+/// pedestal loop): each surrounding pedestal holding a positive-value fuel
+/// that fits whole (or while the link is empty) loses one item and credits
+/// `burnTime / 12`; unlike the dropped scan there is no return, so later
+/// pedestals are tried against the updated store. Progress is credited
+/// once per item (upstream's value call runs twice - gate P4 defect).
+/// Answers the new progress.
+fn burn_pedestal_fuel(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    link: &mut Store,
+    mut progress: i32,
+) -> i32 {
+    for cell in surrounding_pedestals(&*host, level, pos) {
+        let (id, count) = pedestal_state(&*host, level, cell);
+        if count <= 0 {
+            continue;
+        }
+        let Some(key) = stack_of(&*host, &id, 1).map(|stack| stack.item()) else {
+            continue;
+        };
+        let value = fuel_source(host.item_burn_time(key).unwrap_or(0));
+        if value <= 0 {
+            continue;
+        }
+        if link.source() > 0 && link.source().saturating_add(value) > LINK_CAPACITY {
+            continue;
+        }
+        consume_pedestal_slot(host, level, cell, &id, count);
+        link.insert(value);
+        progress = progress.saturating_add(fuel_progress());
+    }
+    progress
+}
+
+/// One main-hand click on the pedestal with an item in hand
+/// (`ArcanePedestal.useItemOn`): the old stack (if any) pops out at the
+/// player, exactly one item leaves the hand for the slot. The empty-hand
+/// take-back is `pedestal_take_back`'s branch (via `right_click_block`).
+/// A survival hand loses the item; a creative hand gives without losing
+/// at this pin (gate S2), which the caller-visible count shows honestly.
+fn pedestal_click(
+    host: &mut dyn ServerHost,
+    click: &BlockClick<'_>,
+    held: Option<&ItemStack>,
+) -> Option<InteractionResult> {
+    if click.hand != Hand::Main {
+        return None;
+    }
+    let level = host.level(click.dimension.key().id())?;
+    let pos = click.pos;
+    if block_id(&*host, level, pos).as_deref() != Some(PEDESTAL) {
+        return None;
+    }
+    let stack = held?;
+    if stack.count() == 0 {
+        return None;
+    }
+    let id = stack.item().id(&*host);
+    let (old_id, old_count) = pedestal_state(&*host, level, pos);
+    if old_count > 0 {
+        let at = host.player(click.player)?.entity().position(&*host)?;
+        if !spawn_pedestal_stack(host, level, at, &old_id, old_count) {
+            return None;
+        }
+    }
+    let hand = ItemPlace::PlayerHand {
+        player: click.player,
+        hand: click.hand,
+    };
+    let resource = ItemResource::of(stack);
+    let took = host
+        .transaction(|host, tx| -> Result<u32, ()> { Ok(hand.extract(host, tx, &resource, 1)) })
+        .ok()
+        .unwrap_or(0);
+    if took == 0 {
+        return None;
+    }
+    write_pedestal(host, level, pos, &id, 1);
+    Some(InteractionResult::Success)
+}
+
+/// The empty-hand take-back (`ArcanePedestal.useItemOn`): the slot's stack
+/// spawns at the player and the slot clears. True only when an empty main
+/// hand actually took a non-empty pedestal.
+fn pedestal_take_back(host: &mut dyn ServerHost, click: &BlockClick<'_>) -> bool {
+    if click.hand != Hand::Main {
+        return false;
+    }
+    if click.stack.is_some_and(|stack| stack.count() > 0) {
+        return false;
+    }
+    let Some(level) = host.level(click.dimension.key().id()) else {
+        return false;
+    };
+    if block_id(&*host, level, click.pos).as_deref() != Some(PEDESTAL) {
+        return false;
+    }
+    let (id, count) = pedestal_state(&*host, level, click.pos);
+    if count <= 0 {
+        return false;
+    }
+    let Some(at) = host
+        .player(click.player)
+        .and_then(|player| player.entity().position(&*host))
+    else {
+        return false;
+    };
+    if !spawn_pedestal_stack(host, level, at, &id, count) {
+        return false;
+    }
+    write_pedestal(host, level, click.pos, "", 0);
+    true
 }
 
 /// `(nutrition, saturation_modifier)` of a food item key, `None` for anything
@@ -1306,6 +1654,22 @@ fn readout(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> String 
             read_int(&data, KEY_CASTS),
             read_int(&data, KEY_SPENT),
         ),
+        PEDESTAL => {
+            let id = match tag_of(&data, KEY_PEDESTAL_ITEM) {
+                Some(Tag::String(value)) => value.to_string_lossy(),
+                _ => String::new(),
+            };
+            let count = read_int(&data, KEY_PEDESTAL_COUNT).max(0);
+            format!(
+                "Arcane pedestal at {pos:?}: item={} count={} t={t}",
+                if id.is_empty() || count == 0 {
+                    "none"
+                } else {
+                    &id
+                },
+                if id.is_empty() { 0 } else { count },
+            )
+        }
         other => format!("{pos:?} is a {other}, not an Ars Nouveau machine."),
     }
 }

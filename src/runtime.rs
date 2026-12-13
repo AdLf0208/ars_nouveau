@@ -438,6 +438,50 @@ pub fn vitalic_can_accept(current: i32) -> bool {
     current < LINK_CAPACITY
 }
 
+/// Whether `pedestal` is one of the link's surrounding pedestals
+/// (`SourcelinkTile.getSurroundingPedestals`: the closed 3x3x3 cube of
+/// `below().east().north()` to `above().west().south()`, so every axis
+/// differs by at most 1). The centre cell holds the link itself upstream,
+/// never a pedestal; it still satisfies the predicate.
+#[must_use]
+pub fn pedestal_in_range(link: [i32; 3], pedestal: [i32; 3]) -> bool {
+    link.iter()
+        .zip(pedestal.iter())
+        .all(|(a, b)| (*a - *b).abs() <= 1)
+}
+
+/// Every cell of the surrounding 3x3x3 cube around `link`, in ascending
+/// (x, y, z) order: the 26 neighbours plus the link's own cell.
+#[must_use]
+pub fn pedestal_positions(link: [i32; 3]) -> Vec<[i32; 3]> {
+    let mut cells = Vec::with_capacity(27);
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            for dz in -1..=1 {
+                cells.push([link[0] + dx, link[1] + dy, link[2] + dz]);
+            }
+        }
+    }
+    cells
+}
+
+/// The pedestal slot after one consume of a `count`-stack of `item`, as the
+/// links' pedestal loops leave it upstream: `removeItem(0, 1)` and then
+/// `setItem(0, craftingRemainder)`. A remainder (lava bucket -> bucket,
+/// stew -> bowl) replaces the slot wholesale with one item; with no
+/// remainder the stack keeps `count - 1`, and an emptied or corrupt slot
+/// reads as empty (`""`, 0).
+#[must_use]
+pub fn pedestal_after_consume(item: &str, count: i32, remainder: Option<&str>) -> (String, i32) {
+    if let Some(remainder) = remainder.filter(|value| !value.is_empty()) {
+        return (remainder.to_string(), 1);
+    }
+    if item.is_empty() || count <= 1 {
+        return (String::new(), 0);
+    }
+    (item.to_string(), count - 1)
+}
+
 /// The `age` at which `block` is grown, if it is a crop this slice counts.
 #[must_use]
 pub fn crop_max_age(block: &str) -> Option<u8> {
@@ -1105,5 +1149,78 @@ mod tests {
         assert!(vitalic_can_accept(0));
         assert!(vitalic_can_accept(LINK_CAPACITY - 1));
         assert!(!vitalic_can_accept(LINK_CAPACITY));
+    }
+
+    #[test]
+    fn a_pedestal_beside_the_link_is_inside_the_surrounding_cube() {
+        // SourcelinkTile.getSurroundingPedestals: betweenClosed(below.east
+        // .north, above.west.south) - every cell with |d| <= 1 per axis.
+        let link = [268, 101, 10];
+        assert!(pedestal_in_range(link, [269, 101, 10]));
+        assert!(pedestal_in_range(link, [267, 100, 9]), "the far corner");
+        assert!(pedestal_in_range(link, [268, 102, 11]));
+        assert!(
+            pedestal_in_range(link, link),
+            "the centre cell is scanned (it holds the link, never a pedestal)"
+        );
+    }
+
+    #[test]
+    fn a_pedestal_two_blocks_away_is_outside_the_cube() {
+        let link = [268, 101, 10];
+        assert!(!pedestal_in_range(link, [270, 101, 10]), "dx=2 credits 0");
+        assert!(!pedestal_in_range(link, [268, 99, 10]), "dy=2 credits 0");
+        assert!(!pedestal_in_range(link, [268, 101, 12]), "dz=2 credits 0");
+        assert!(
+            !pedestal_in_range(link, [269, 100, 12]),
+            "one axis out is out"
+        );
+    }
+
+    #[test]
+    fn the_surrounding_pedestal_cube_has_twenty_seven_cells() {
+        let cells = pedestal_positions([268, 101, 10]);
+        assert_eq!(cells.len(), 27, "the 3x3x3 cube around the link");
+        assert!(cells.contains(&[267, 100, 9]));
+        assert!(cells.contains(&[269, 102, 11]));
+        assert!(cells.contains(&[268, 101, 10]));
+        assert!(!cells.contains(&[270, 101, 10]));
+    }
+
+    #[test]
+    fn consuming_a_pedestal_item_leaves_one_less_or_its_remainder() {
+        // Upstream consume: removeItem(0, 1), then setItem(0, remainder) -
+        // a remainder replaces the slot wholesale (one item), otherwise the
+        // stack keeps count-1.
+        assert_eq!(
+            pedestal_after_consume("minecraft:bread", 1, None),
+            (String::new(), 0),
+            "one bread leaves an empty slot"
+        );
+        assert_eq!(
+            pedestal_after_consume("minecraft:bread", 3, None),
+            ("minecraft:bread".to_string(), 2),
+            "a larger stack keeps the rest"
+        );
+        assert_eq!(
+            pedestal_after_consume("minecraft:lava_bucket", 1, Some("minecraft:bucket")),
+            ("minecraft:bucket".to_string(), 1),
+            "a lava bucket leaves the empty bucket"
+        );
+        assert_eq!(
+            pedestal_after_consume("minecraft:mushroom_stew", 2, Some("minecraft:bowl")),
+            ("minecraft:bowl".to_string(), 1),
+            "the remainder replaces the slot, upstream setItem semantics"
+        );
+        assert_eq!(
+            pedestal_after_consume("", 0, None),
+            (String::new(), 0),
+            "an empty slot stays empty"
+        );
+        assert_eq!(
+            pedestal_after_consume("minecraft:bread", -2, None),
+            (String::new(), 0),
+            "a corrupt count never goes negative"
+        );
     }
 }

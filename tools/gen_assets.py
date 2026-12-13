@@ -107,6 +107,14 @@ def texture(kind: str, fill_rows: int = 0) -> bytes:
                     c = (220, 232, 238)
                     if (x + y) % 5 == 0:
                         c = (228, 240, 244)
+            elif kind == "pedestal":
+                c = (164, 158, 148)  # pale sourcestone
+                if y in (3, 12) or x in (7, 8) and y in (4, 5, 6):
+                    c = (196, 160, 60)  # gold trim band
+                elif (x * 5 + y * 3) % 11 == 0:
+                    c = (150, 142, 130)
+                elif x in (0, 15) or y in (0, 15):
+                    c = (116, 110, 100)
             elif kind == "turret":
                 c = (104, 76, 150)  # amethyst purple
                 if y < 3:
@@ -137,6 +145,7 @@ put("assets/ars_nouveau/textures/block/volcanic_sourcelink.png", texture("volcan
 put("assets/ars_nouveau/textures/block/alchemical_sourcelink.png", texture("alchemical"))
 put("assets/ars_nouveau/textures/block/vitalic_sourcelink.png", texture("vitalic"))
 put("assets/ars_nouveau/textures/block/basic_spell_turret.png", texture("turret"))
+put("assets/ars_nouveau/textures/block/arcane_pedestal.png", texture("pedestal"))
 # Jar fill steps 0..11: model suffixes as slice 1 named them; rows rise monotonically.
 JAR_MODELS = [
     "source_jar0", "source_jar_sliver", "source_jar10", "source_jar20",
@@ -155,7 +164,7 @@ for suffix, rows in zip(JAR_MODELS, JAR_ROWS):
     )
 
 # --- block models --------------------------------------------------------------
-for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink", "vitalic_sourcelink"):
+for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink", "vitalic_sourcelink", "arcane_pedestal"):
     put(
         f"assets/ars_nouveau/models/block/{name}.json",
         dump({
@@ -221,13 +230,17 @@ put(
     dump({"variants": {"": {"model": "ars_nouveau:block/basic_spell_turret"}}}),
 )
 put(
+    "assets/ars_nouveau/blockstates/arcane_pedestal.json",
+    dump({"variants": {"": {"model": "ars_nouveau:block/arcane_pedestal"}}}),
+)
+put(
     "assets/ars_nouveau/blockstates/source_jar.json",
     dump({"variants": {
         f"fill={step}": {"model": f"ars_nouveau:block/source_jar/{model}"}
         for step, model in enumerate(JAR_MODELS)
     }}),
 )
-for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink", "vitalic_sourcelink", "potion_jar", "source_jar"):
+for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink", "vitalic_sourcelink", "potion_jar", "source_jar", "arcane_pedestal"):
     put(
         f"assets/ars_nouveau/items/{name}.json",
         dump({"model": {"type": "minecraft:model", "model": f"ars_nouveau:item/{name}"}}),
@@ -245,6 +258,7 @@ put(
         "block.ars_nouveau.vitalic_sourcelink": "Vitalic Sourcelink",
         "block.ars_nouveau.potion_jar": "Potion Jar",
         "block.ars_nouveau.basic_spell_turret": "Basic Spell Turret",
+        "block.ars_nouveau.arcane_pedestal": "Arcane Pedestal",
         "itemGroup.ars_nouveau": "Ars Nouveau",
     }),
 )
@@ -265,6 +279,7 @@ for name, occludes in (
     ("potion_jar", False),
     ("basic_spell_turret", True),
     ("source_jar", False),
+    ("arcane_pedestal", False),
 ):
     props = dict(STONE_PROPS)
     if not occludes:
@@ -278,7 +293,7 @@ for name, occludes in (
     put(f"data/ars_nouveau/horizon/block/{name}.json", dump(decl))
 
 # --- data: loot (26.3 singular condition) ---------------------------------------
-for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink", "vitalic_sourcelink", "potion_jar", "source_jar"):
+for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink", "vitalic_sourcelink", "potion_jar", "source_jar", "arcane_pedestal"):
     put(
         f"data/ars_nouveau/loot_table/blocks/{name}.json",
         dump({
@@ -363,6 +378,19 @@ RECIPES = {
         "ingredients": ["ars_nouveau:source_jar", "minecraft:amethyst_shard"],
         "result": {"count": 1, "id": "ars_nouveau:potion_jar"},
     },
+    # Upstream RecipeDatagen:76-79 "xzx"/"yxy"/"yxy", x=sourcestone
+    # (minecraft:stone stand-in, not carried), y=c:nuggets/gold
+    # (gold_ingot stand-in), z=SOURCE_GEM (amethyst shard stand-in).
+    "arcane_pedestal": {
+        "type": "minecraft:crafting_shaped", "category": "misc",
+        "key": {
+            "x": "minecraft:stone",
+            "y": "minecraft:gold_ingot",
+            "z": "minecraft:amethyst_shard",
+        },
+        "pattern": ["xzx", "yxy", "yxy"],
+        "result": {"count": 1, "id": "ars_nouveau:arcane_pedestal"},
+    },
     "basic_spell_turret": {
         "type": "minecraft:crafting_shaped", "category": "misc",
         "key": {
@@ -397,6 +425,7 @@ put(
         "ars_nouveau:potion_jar",
         "ars_nouveau:source_jar",
         "ars_nouveau:basic_spell_turret",
+        "ars_nouveau:arcane_pedestal",
     ]}),
 )
 

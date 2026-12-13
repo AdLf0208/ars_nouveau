@@ -4,7 +4,7 @@
 # SDK layout at pin `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`. This manifest is
 # the only identity. `src/runtime.rs` is slice 1's pure logic plus slice 2's
 # mycelial food rules and slice 3's volcanic fuel rules; `src/lib.rs` is the
-# glue (five block-entity Parts).
+# glue (nine block-entity Parts).
 #
 # Licence (dispatch-gate 2026-12-13, exit 0): code LGPL-3.0-only; assets
 # All Rights Reserved -> assets-ARR split (2026-11-21 ruling): port the
@@ -14,7 +14,7 @@
 # publication is the orchestrator/publisher's step.
 id = "ars_nouveau"
 name = "Ars Nouveau"
-version = "0.2.4"
+version = "0.2.5"
 description = """Ars Nouveau for Horizon: a crop-fed agronomic sourcelink earns 20 source per grown
 crop in its 15-block sphere and pushes it every 100 ticks into a source jar within
 Manhattan 5; a mycelial sourcelink consumes dropped food beside it every 40 ticks
@@ -25,7 +25,9 @@ it (75 plus each stored effect's duration/50 + amplifier*250 + 150, multiplied b
 2.1^distinct past one effect) and pushes on the same cycle, and a potion bottle
 right-clicked on the potion jar fills it by 100; a vitalic sourcelink ages each baby
 beside it by 500 ticks every 60 ticks for 10 source a baby and is credited 600 for a
-breeding and 200 for a death within sphere 15, pushing on the same cycle; the jar stores 10,000 source and
+breeding and 200 for a death within sphere 15, pushing on the same cycle; an arcane pedestal holds one
+item that the mycelial (food) and volcanic (fuel) links consume in their surrounding 3x3x3 for the same
+values as dropped items (bread = 91, coal = 133); the jar stores 10,000 source and
 shows its fill 0..11; a basic spell turret pays 25 source a cast (Projectile + Harm),
 drawn from jars within Manhattan 10, and Harm takes 5.0 health within reach 8."""
 authors = ["baileyholl", "AdLf0208"]

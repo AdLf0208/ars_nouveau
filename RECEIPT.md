@@ -1,11 +1,11 @@
-# Package receipt — ars_nouveau 0.2.4
+# Package receipt — ars_nouveau 0.2.5
 
 | field | value |
 |---|---|
-| version | `0.2.4` |
+| version | `0.2.5` |
 | file | `ars_nouveau.hmod` |
-| bytes | 87,411 |
-| sha256 | `eb9d08df5178e9797b520969f713375605ef7fd0f8f7eb8a73da9147388acc1e` |
+| bytes | 95,036 |
+| sha256 | `4e1397d88798df301e0b0f90df5d7e20ddb7dc418a2c53a5beab0ee1902f88fb` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` |
