@@ -61,6 +61,14 @@ def texture(kind: str, fill_rows: int = 0) -> bytes:
                     c = (74, 104, 48)
                 elif x in (0, 15) or y in (0, 15):
                     c = (60, 84, 40)
+            elif kind == "mycelial":
+                c = (122, 94, 84)  # mycelium brown-purple
+                if (x * 3 + y * 7) % 11 == 0:
+                    c = (196, 64, 52)  # mushroom-cap red flecks
+                elif (x + y * 5) % 9 == 0:
+                    c = (214, 196, 170)  # pale mycelium threads
+                elif x in (0, 15) or y in (0, 15):
+                    c = (92, 70, 66)
             elif kind == "turret":
                 c = (104, 76, 150)  # amethyst purple
                 if y < 3:
@@ -86,6 +94,7 @@ def texture(kind: str, fill_rows: int = 0) -> bytes:
 
 # --- textures -----------------------------------------------------------------
 put("assets/ars_nouveau/textures/block/agronomic_sourcelink.png", texture("link"))
+put("assets/ars_nouveau/textures/block/mycelial_sourcelink.png", texture("mycelial"))
 put("assets/ars_nouveau/textures/block/basic_spell_turret.png", texture("turret"))
 # Jar fill steps 0..11: model suffixes as slice 1 named them; rows rise monotonically.
 JAR_MODELS = [
@@ -105,7 +114,7 @@ for suffix, rows in zip(JAR_MODELS, JAR_ROWS):
     )
 
 # --- block models --------------------------------------------------------------
-for name in ("agronomic_sourcelink", "basic_spell_turret"):
+for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink"):
     put(
         f"assets/ars_nouveau/models/block/{name}.json",
         dump({
@@ -128,6 +137,10 @@ put(
     dump({"variants": {"": {"model": "ars_nouveau:block/agronomic_sourcelink"}}}),
 )
 put(
+    "assets/ars_nouveau/blockstates/mycelial_sourcelink.json",
+    dump({"variants": {"": {"model": "ars_nouveau:block/mycelial_sourcelink"}}}),
+)
+put(
     "assets/ars_nouveau/blockstates/basic_spell_turret.json",
     dump({"variants": {"": {"model": "ars_nouveau:block/basic_spell_turret"}}}),
 )
@@ -138,7 +151,7 @@ put(
         for step, model in enumerate(JAR_MODELS)
     }}),
 )
-for name in ("agronomic_sourcelink", "basic_spell_turret", "source_jar"):
+for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "source_jar"):
     put(
         f"assets/ars_nouveau/items/{name}.json",
         dump({"model": {"type": "minecraft:model", "model": f"ars_nouveau:item/{name}"}}),
@@ -150,6 +163,7 @@ put(
     dump({
         "block.ars_nouveau.source_jar": "Source Jar",
         "block.ars_nouveau.agronomic_sourcelink": "Agronomic Sourcelink",
+        "block.ars_nouveau.mycelial_sourcelink": "Mycelial Sourcelink",
         "block.ars_nouveau.basic_spell_turret": "Basic Spell Turret",
         "itemGroup.ars_nouveau": "Ars Nouveau",
     }),
@@ -164,6 +178,7 @@ STONE_PROPS = {
 }
 for name, occludes in (
     ("agronomic_sourcelink", False),
+    ("mycelial_sourcelink", False),
     ("basic_spell_turret", True),
     ("source_jar", False),
 ):
@@ -179,7 +194,7 @@ for name, occludes in (
     put(f"data/ars_nouveau/horizon/block/{name}.json", dump(decl))
 
 # --- data: loot (26.3 singular condition) ---------------------------------------
-for name in ("agronomic_sourcelink", "basic_spell_turret", "source_jar"):
+for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "source_jar"):
     put(
         f"data/ars_nouveau/loot_table/blocks/{name}.json",
         dump({
@@ -209,6 +224,18 @@ RECIPES = {
         "pattern": [" s ", "gig", " s "],
         "result": {"count": 1, "id": "ars_nouveau:agronomic_sourcelink"},
     },
+    # Upstream RecipeDatagen:385-391 " s "/"gig"/" s ", gold tag, source gem
+    # (amethyst stand-in, slice-1 deviation), mushroom stew centre.
+    "mycelial_sourcelink": {
+        "type": "minecraft:crafting_shaped", "category": "misc",
+        "key": {
+            "g": "minecraft:gold_ingot",
+            "i": "minecraft:mushroom_stew",
+            "s": "minecraft:amethyst_shard",
+        },
+        "pattern": [" s ", "gig", " s "],
+        "result": {"count": 1, "id": "ars_nouveau:mycelial_sourcelink"},
+    },
     "basic_spell_turret": {
         "type": "minecraft:crafting_shaped", "category": "misc",
         "key": {
@@ -236,6 +263,7 @@ put(
     "data/minecraft/tags/block/mineable/pickaxe.json",
     dump({"values": [
         "ars_nouveau:agronomic_sourcelink",
+        "ars_nouveau:mycelial_sourcelink",
         "ars_nouveau:source_jar",
         "ars_nouveau:basic_spell_turret",
     ]}),

@@ -2,8 +2,8 @@
 #
 # Migrated 2026-12-13 from the retired `.hnmod` bundle at pin `1d63e0a` to the
 # SDK layout at pin `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`. This manifest is
-# the only identity. `src/runtime.rs` is slice 1's pure logic carried unchanged;
-# `src/lib.rs` is the new glue (three block-entity Parts).
+# the only identity. `src/runtime.rs` is slice 1's pure logic plus slice 2's
+# mycelial food rules; `src/lib.rs` is the glue (four block-entity Parts).
 #
 # Licence (dispatch-gate 2026-12-13, exit 0): code LGPL-3.0-only; assets
 # All Rights Reserved -> assets-ARR split (2026-11-21 ruling): port the
@@ -13,12 +13,13 @@
 # publication is the orchestrator/publisher's step.
 id = "ars_nouveau"
 name = "Ars Nouveau"
-version = "0.2.0"
+version = "0.2.1"
 description = """Ars Nouveau for Horizon: a crop-fed agronomic sourcelink earns 20 source per grown
 crop in its 15-block sphere and pushes it every 100 ticks into a source jar within
-Manhattan 5; the jar stores 10,000 source and shows its fill 0..11; a basic spell
-turret pays 25 source a cast (Projectile + Harm), drawn from jars within Manhattan
-10, and Harm takes 5.0 health within reach 8."""
+Manhattan 5; a mycelial sourcelink consumes dropped food beside it every 40 ticks
+(bread = 91 source) and pushes on the same cycle; the jar stores 10,000 source and
+shows its fill 0..11; a basic spell turret pays 25 source a cast (Projectile + Harm),
+drawn from jars within Manhattan 10, and Harm takes 5.0 health within reach 8."""
 authors = ["baileyholl", "AdLf0208"]
 api = "0.2"
 side = "both"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Craft all three recipes the ars_nouveau package carries, in a real crafting table.
+"""Craft all four recipes the ars_nouveau package carries, in a real crafting table.
 
 Called by `tools/e2e.sh` with the open game's control socket. The crafting
 table exposes the 3x3 grid as slots 100-108 (row-major) and the result as 200
@@ -152,6 +152,17 @@ def main() -> int:
         ],
         "ars_nouveau:basic_spell_turret", 1, "minecraft:redstone_block",
     )
+    # mycelial_sourcelink: " s " / "gig" / " s " (amethyst, gold, mushroom stew centre)
+    check(
+        "mycelial sourcelink: 2 amethyst, 2 gold and mushroom stew in the centre",
+        [(AMETHYST, 2), (GOLD, 2), ("minecraft:mushroom_stew", 1)],
+        [
+            (AMETHYST, every(GRID["tm"], GRID["bm"])),
+            (GOLD, every(GRID["ml"], GRID["mr"])),
+            ("minecraft:mushroom_stew", every(GRID["mm"])),
+        ],
+        "ars_nouveau:mycelial_sourcelink", 1, "minecraft:mushroom_stew",
+    )
     # source_jar: yyy / x x / yyy (oak slab frame, glass sides)
     check(
         "source jar: 6 oak slabs around 2 glass",
@@ -186,7 +197,7 @@ def main() -> int:
         for line in failures:
             print(f"  FAIL {line}", file=sys.stderr)
         return 1
-    print("  all three carried recipes craft their declared id and count, the grid empties,")
+    print("  all four carried recipes craft their declared id and count, the grid empties,")
     print("  each distinctive ingredient is consumed, and two wrong-ingredient controls craft nothing")
     return 0
 

@@ -32,6 +32,8 @@ pub const CAST_DAMAGE: f32 = 5.0;
 pub const TURRET_RANGE: f64 = 8.0;
 /// `SourceUtil.takeSourceMultipleWithParticles(pos, level, 10, manaCost)`.
 pub const SOURCE_RANGE: i32 = 10;
+/// `MycelialSourcelinkTile.tick`: intake runs on `gameTime % 40 == 0`.
+pub const MYCELIAL_PERIOD: i64 = 40;
 
 /// The vanilla crops the field counts, with the `age` they are grown at
 /// (`CropBlock`'s 0..7, `BeetrootBlock`'s 0..3, `SweetBerryBushBlock`'s 0..3,
@@ -141,6 +143,66 @@ pub fn field_source(mature: usize) -> i32 {
     i32::try_from(mature)
         .unwrap_or(i32::MAX)
         .saturating_mul(SOURCE_PER_GROWTH)
+}
+
+/// The source one food item is worth to the mycelial sourcelink, as
+/// `MycelialSourcelinkTile.getSourceValue` computes it:
+/// `11 * nutrition + (int)(30.0 * (saturation_modifier * 2.0))`, and for a
+/// magic food then `+10` and a further `(int)(mana * 1.5)` on the running
+/// total. `saturation()` there is the modifier (see the gate log), not the
+/// saturation amount. A negative or non-finite input earns nothing.
+#[must_use]
+pub fn food_source(nutrition: i32, saturation_modifier: f32, magic: bool) -> i32 {
+    let nutrition = nutrition.max(0);
+    let modifier = if saturation_modifier.is_finite() && saturation_modifier > 0.0 {
+        saturation_modifier
+    } else {
+        0.0
+    };
+    let mut mana = nutrition
+        .saturating_mul(11)
+        .saturating_add((30.0 * (modifier * 2.0)) as i32);
+    if magic {
+        mana = mana.saturating_add(10);
+        mana = mana.saturating_add((mana as f32 * 1.5) as i32);
+    }
+    mana
+}
+
+/// The saturation modifier behind a food component's saturation amount:
+/// vanilla's amount is `nutrition * modifier * 2`, so the modifier is the
+/// amount over twice the nutrition (measured in game: bread carries 6.0).
+/// No nutrition, or a non-finite or negative amount, has no modifier.
+#[must_use]
+pub fn saturation_modifier(nutrition: i32, saturation: f32) -> f32 {
+    if nutrition <= 0 || !saturation.is_finite() || saturation <= 0.0 {
+        return 0.0;
+    }
+    saturation / (2.0 * nutrition as f32)
+}
+
+/// The random-action progress one fed food earns upstream: 1, plus 4 more for
+/// a magic food (`MycelialSourcelinkTile.getSourceValue`).
+#[must_use]
+pub fn food_progress(magic: bool) -> i32 {
+    if magic { 5 } else { 1 }
+}
+
+/// Whether `item` is in upstream's `ars_nouveau:magic_food` tag
+/// (`ItemTagProvider`: the source berry pie and roll; neither is carried by
+/// this port yet, so the check is inert for every item that can exist here).
+#[must_use]
+pub fn is_magic_food(item: &str) -> bool {
+    matches!(
+        item,
+        "ars_nouveau:source_berry_pie" | "ars_nouveau:source_berry_roll"
+    )
+}
+
+/// Whether the mycelial link takes food on this game tick (`gameTime % 40 == 0`).
+#[must_use]
+pub fn intake_due(game_time: i64) -> bool {
+    game_time.rem_euclid(MYCELIAL_PERIOD) == 0
 }
 
 /// The `age` at which `block` is grown, if it is a crop this slice counts.
@@ -514,5 +576,76 @@ mod tests {
             CAST_COST - 1,
             "no jar is drained on a refusal"
         );
+    }
+
+    #[test]
+    fn bread_is_worth_ninety_one_source() {
+        // MycelialSourcelinkTile.getSourceValue: 11*5 + (int)(30*(0.6*2)) = 55+36.
+        assert_eq!(food_source(5, 0.6, false), 91);
+    }
+
+    #[test]
+    fn food_source_follows_the_upstream_formula_per_food() {
+        assert_eq!(food_source(4, 0.3, false), 62, "apple: 44 + 18");
+        assert_eq!(food_source(8, 0.8, false), 136, "cooked beef: 88 + 48");
+        assert_eq!(food_source(6, 1.2, false), 138, "golden carrot: 66 + 72");
+        assert_eq!(food_source(6, 0.6, false), 102, "mushroom stew: 66 + 36");
+        assert_eq!(
+            food_source(0, 0.0, false),
+            0,
+            "a zero food is worth nothing"
+        );
+    }
+
+    #[test]
+    fn a_magic_food_earns_the_upstream_bonus() {
+        // mana += 10, then mana += (int)(mana * 1.5): bread 91 -> 101 + 151 = 252.
+        assert_eq!(food_source(5, 0.6, true), 252);
+        assert_eq!(food_progress(false), 1, "one progress per food fed");
+        assert_eq!(food_progress(true), 5, "magic food adds four more progress");
+    }
+
+    #[test]
+    fn only_the_magic_food_tag_members_are_magic() {
+        assert!(is_magic_food("ars_nouveau:source_berry_pie"));
+        assert!(is_magic_food("ars_nouveau:source_berry_roll"));
+        assert!(!is_magic_food("minecraft:bread"));
+        assert!(!is_magic_food("minecraft:mushroom_stew"));
+    }
+
+    #[test]
+    fn a_negative_food_never_creates_source() {
+        assert_eq!(food_source(-3, 0.6, false), 36, "nutrition clamps at 0");
+        assert_eq!(food_source(5, -1.0, false), 55, "the modifier clamps at 0");
+        assert_eq!(food_source(5, f32::NAN, false), 55, "NaN reads as no bonus");
+    }
+
+    #[test]
+    fn the_food_component_saturation_is_an_amount_not_a_modifier() {
+        // Measured in game at 11cd443: bread's component carries saturation
+        // 6.0 (= 5 * 0.6 * 2), so the modifier upstream's formula wants is
+        // amount / (2 * nutrition). One bread must come back to exactly 91.
+        assert!((saturation_modifier(5, 6.0) - 0.6).abs() < 1e-6);
+        assert_eq!(food_source(5, saturation_modifier(5, 6.0), false), 91);
+        assert_eq!(food_source(4, saturation_modifier(4, 2.4), false), 62);
+        assert_eq!(
+            saturation_modifier(0, 6.0),
+            0.0,
+            "no nutrition, no modifier"
+        );
+        assert_eq!(saturation_modifier(5, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn the_mycelial_link_feeds_every_forty_ticks() {
+        assert_eq!(
+            MYCELIAL_PERIOD, 40,
+            "MycelialSourcelinkTile.tick: gameTime % 40"
+        );
+        assert!(intake_due(0));
+        assert!(intake_due(40));
+        assert!(intake_due(400));
+        assert!(!intake_due(39));
+        assert!(!intake_due(41));
     }
 }

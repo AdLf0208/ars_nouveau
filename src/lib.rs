@@ -1,4 +1,4 @@
-//! Ars Nouveau for Horizon — migration slice: the source loop as one `impl Hooks` and three
+//! Ars Nouveau for Horizon — the source loop as one `impl Hooks` and four
 //! block-entity Parts.
 //!
 //! Migrated from the retired `.hnmod` bundle (pin `1d63e0a`) to the flat native `.hmod` at
@@ -6,8 +6,10 @@
 //! 100 ticks and pushes 20 source per crop into a source jar within Manhattan 5; the jar
 //! (10,000) shows its `fill` state; the basic spell turret pays 25 source a cast, drawn
 //! from jars within Manhattan 10, and Harm takes 5.0 health from the nearest mob within
-//! reach 8. The pure rules are [`runtime`], carried unchanged from slice 1 and unit-tested
-//! by `cargo test` alone; this file is only the game glue.
+//! reach 8. Slice 2 adds the mycelial sourcelink: every 40 ticks it consumes one item
+//! from each food item entity in its inflate-1 box (bread = 91 source), then pushes to a
+//! jar on the same 100-tick cycle. The pure rules are [`runtime`], unit-tested by
+//! `cargo test` alone; this file is only the game glue.
 //!
 //! Gate at `11cd443` (see `notes.md`, migration section): BE Parts
 //! (`block_entity_type`/`block_entity_part`, `block_entity_ticks`/`block_entity_tick`),
@@ -29,12 +31,15 @@ use mod_api::{
 };
 use runtime::{
     CAST_COST, CAST_DAMAGE, JAR_CAPACITY, LINK_CAPACITY, LINK_RANGE, Mob, PUSH_RANGE, SOURCE_RANGE,
-    Store, cast_target, crop_max_age, field_source, fill_state, is_mature_crop, offsets_within,
-    push_due, push_target, take_across, transfer, within_manhattan,
+    Store, cast_target, crop_max_age, field_source, fill_state, food_progress, food_source,
+    intake_due, is_magic_food, is_mature_crop, offsets_within, push_due, push_target,
+    saturation_modifier, take_across, transfer, within_manhattan,
 };
 
 /// The agronomic sourcelink (`BlockRegistry.AGRONOMIC_SOURCELINK`).
 const LINK: &str = "ars_nouveau:agronomic_sourcelink";
+/// The mycelial sourcelink (`BlockRegistry.MYCELIAL_BLOCK`).
+const MYCELIAL: &str = "ars_nouveau:mycelial_sourcelink";
 /// The source jar (`BlockRegistry.SOURCE_JAR`).
 const JAR: &str = "ars_nouveau:source_jar";
 /// The basic spell turret (`BlockRegistry.BASIC_SPELL_TURRET`).
@@ -42,6 +47,7 @@ const TURRET: &str = "ars_nouveau:basic_spell_turret";
 
 /// Block entity type names (this mod's namespace, one per block).
 const LINK_TYPE: &str = "agronomic_sourcelink";
+const MYCELIAL_TYPE: &str = "mycelial_sourcelink";
 const JAR_TYPE: &str = "source_jar";
 const TURRET_TYPE: &str = "basic_spell_turret";
 
@@ -50,6 +56,13 @@ const KEY_SOURCE: &str = "source";
 /// This port's turret bookkeeping, for the `/arsnouveau info` readout.
 const KEY_CASTS: &str = "casts";
 const KEY_SPENT: &str = "spent";
+/// The mycelial link's random-action progress (`SourcelinkTile.progress`, saved).
+const KEY_PROGRESS: &str = "progress";
+/// The item component that makes an item food, and its two read fields.
+const FOOD_COMPONENT: &str = "minecraft:food";
+const NUTRITION: &str = "nutrition";
+const SATURATION: &str = "saturation";
+const SATURATION_MODIFIER: &str = "saturation_modifier";
 /// The jar's block-state property (`SourceJar.fill`, 0..=11).
 const FILL: &str = "fill";
 
@@ -65,6 +78,11 @@ impl Hooks for Mod {
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
         let link = r.block_entity_type(LINK_TYPE).blocks(&[LINK]).build();
         let _ = r.block_entity_part(&link, LinkPart);
+        let mycelial = r
+            .block_entity_type(MYCELIAL_TYPE)
+            .blocks(&[MYCELIAL])
+            .build();
+        let _ = r.block_entity_part(&mycelial, MycelialPart);
         let jar = r.block_entity_type(JAR_TYPE).blocks(&[JAR]).build();
         let _ = r.block_entity_part(&jar, JarPart);
         let turret = r.block_entity_type(TURRET_TYPE).blocks(&[TURRET]).build();
@@ -144,6 +162,29 @@ impl BlockEntityPart for LinkPart {
 
     fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         tick_link(host, event);
+    }
+}
+
+/// The mycelial sourcelink: eat dropped food in its inflate-1 box every 40
+/// ticks, push to a jar every 100 (upstream `MycelialSourcelinkTile.tick`
+/// calling `SourcelinkTile.tick` first).
+struct MycelialPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for MycelialPart {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for MycelialPart {
+    fn block_entity(&self, _: LevelSide, _: &mut BlockEntityEvent<'_>) -> Option<Compound> {
+        Some(Compound::new())
+    }
+
+    fn block_entity_ticks(&self, _: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        event.ticks = true;
+    }
+
+    fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        tick_mycelial(host, event);
     }
 }
 
@@ -230,6 +271,124 @@ fn tick_link(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         write_int(&mut event.entity.nbt, KEY_SOURCE, link.source());
     } else {
         *event.reply = BlockEntityTickReply::Unchanged;
+    }
+}
+
+fn tick_mycelial(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+    let Some(level) = level_in_place(host) else {
+        *event.reply = BlockEntityTickReply::Unchanged;
+        return;
+    };
+    let pos = event.pos;
+    let game_time = level.game_time(&*host).unwrap_or(0);
+    let mut link = Store::new(LINK_CAPACITY);
+    link.insert(read_int(&event.entity.nbt, KEY_SOURCE));
+    let mut progress = read_int(&event.entity.nbt, KEY_PROGRESS);
+    // Upstream order: super.tick() pushes first, then the %40 intake runs.
+    if push_due(game_time) && link.source() > 0 {
+        push_to_jar(host, level, pos, &mut link);
+    }
+    if intake_due(game_time) && link.room() > 0 {
+        progress = feed_link(host, level, pos, &mut link, progress);
+    }
+    let mut changed = false;
+    if read_int(&event.entity.nbt, KEY_SOURCE) != link.source() {
+        write_int(&mut event.entity.nbt, KEY_SOURCE, link.source());
+        changed = true;
+    }
+    if read_int(&event.entity.nbt, KEY_PROGRESS) != progress {
+        write_int(&mut event.entity.nbt, KEY_PROGRESS, progress);
+        changed = true;
+    }
+    if !changed {
+        *event.reply = BlockEntityTickReply::Unchanged;
+    }
+}
+
+/// One intake pass (`MycelialSourcelinkTile.tick`): every food item entity in
+/// the link block's AABB inflated by 1 loses one item and credits its
+/// `getSourceValue`. The crafting remainder (a stew's bowl) is not returned:
+/// recorded gap in notes.md. Answers the new progress.
+fn feed_link(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    link: &mut Store,
+    mut progress: i32,
+) -> i32 {
+    let min = [
+        f64::from(pos[0] - 1),
+        f64::from(pos[1] - 1),
+        f64::from(pos[2] - 1),
+    ];
+    let max = [
+        f64::from(pos[0] + 2),
+        f64::from(pos[1] + 2),
+        f64::from(pos[2] + 2),
+    ];
+    let Some(entities) = level.entities_in(&*host, min, max) else {
+        return progress;
+    };
+    for entity in entities {
+        if link.room() <= 0 {
+            break;
+        }
+        let Some(item) = host.item_entity(entity) else {
+            continue;
+        };
+        let Some(stack) = item.stack(&*host) else {
+            continue;
+        };
+        let id = stack.item().id(&*host);
+        let Some((nutrition, modifier)) = food_of(&*host, stack.item()) else {
+            continue;
+        };
+        let magic = is_magic_food(&id);
+        let value = food_source(nutrition, modifier, magic);
+        let consumed = match stack.shrink(1) {
+            Some(smaller) => item.set_stack(host, smaller).unwrap_or(false),
+            None => entity.discard(&mut *host),
+        };
+        if consumed {
+            link.insert(value);
+            progress = progress.saturating_add(food_progress(magic));
+        }
+    }
+    progress
+}
+
+/// `(nutrition, saturation_modifier)` of a food item key, `None` for anything
+/// without a `minecraft:food` component (upstream's `food == null`). The
+/// component carries the saturation *amount* (bread: 6.0, measured in game),
+/// not the modifier upstream's formula reads, so it is converted back.
+fn food_of(host: &dyn Host, key: mod_api::ItemKey) -> Option<(i32, f32)> {
+    let food = host.item_default_component(key, FOOD_COMPONENT)?;
+    let nutrition = tag_i32(food.get(NUTRITION)?)?;
+    let amount = food
+        .get(SATURATION)
+        .and_then(tag_f32)
+        .or_else(|| food.get(SATURATION_MODIFIER).and_then(tag_f32))
+        .unwrap_or(0.0);
+    Some((nutrition, saturation_modifier(nutrition, amount)))
+}
+
+fn tag_i32(tag: &Tag) -> Option<i32> {
+    match tag {
+        Tag::Int(value) => Some(*value),
+        Tag::Long(value) => i32::try_from(*value).ok(),
+        Tag::Float(bits) => Some(f32::from_bits(*bits) as i32),
+        Tag::Double(bits) => Some(f64::from_bits(*bits) as i32),
+        _ => None,
+    }
+}
+
+fn tag_f32(tag: &Tag) -> Option<f32> {
+    match tag {
+        Tag::Float(bits) => Some(f32::from_bits(*bits)),
+        Tag::Double(bits) => Some(f64::from_bits(*bits) as f32),
+        Tag::Int(value) => Some(*value as f32),
+        Tag::Long(value) => Some(*value as f32),
+        _ => None,
     }
 }
 
@@ -427,6 +586,11 @@ fn readout(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> String 
             source.clamp(0, LINK_CAPACITY),
             count_mature_crops(&*host, level, pos),
         ),
+        MYCELIAL => format!(
+            "Mycelial sourcelink at {pos:?}: source={}/{LINK_CAPACITY} progress={} t={t}",
+            source.clamp(0, LINK_CAPACITY),
+            read_int(&data, KEY_PROGRESS),
+        ),
         TURRET => format!(
             "Spell turret at {pos:?}: casts={} spent={} t={t}",
             read_int(&data, KEY_CASTS),
@@ -443,7 +607,7 @@ fn set_source(
     amount: i32,
 ) -> Option<String> {
     let block = block_id(&*host, level, pos)?;
-    if block != LINK && block != JAR {
+    if block != LINK && block != MYCELIAL && block != JAR {
         return None;
     }
     host.block_entity(level, pos)?;

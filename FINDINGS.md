@@ -141,3 +141,24 @@ The loop works end to end: 81 grown crops feed 1,620 source per 100-tick cycle
 into the jar beside the link, a link 20 blocks from the field feeds nothing, the
 turret pays exactly 25 per cast and Harm takes 5 health, a turret with no source
 casts nothing, and the crop-fed loop casts.
+
+## 8. Slice 2 findings: the mycelial sourcelink (2026-12-13)
+
+Read at the same upstream commit (`d2d1401cff26fbe7c9a40b063a21aafbdb911496`):
+
+| Upstream file | Behaviour taken |
+|---|---|
+| `common/block/tile/MycelialSourcelinkTile.java:31-62` | tick: super (100t push), then every 40t if it can accept source, consume 1 from each food item entity in AABB(block).inflate(1.0); pedestals in the surrounding 3x3x3 |
+| `common/block/tile/MycelialSourcelinkTile.java:64-82` | value: `11*nutrition + (int)(30*(saturation_modifier*2))`; magic tag food then +10 and +(int)(mana*1.5); progress +1 (+4 if magic) |
+| `common/datagen/ItemTagProvider.java:64-66` | MAGIC_FOOD = source berry pie, source berry roll (not carried in this port) |
+| `common/block/MycelialSourcelinkBlock.java:50-61` | noOcclusion tickable block with a MycelialSourcelinkTile BE |
+| `common/datagen/RecipeDatagen.java:385-391` | shaped gold/source-gem/mushroom stew (source gem uses slice 1's amethyst stand-in) |
+| `common/event/EventHandler.java:323-331` | the only eat-finish handler is a familiar perk; eating never feeds any sourcelink |
+
+Numbers that must not drift: intake period 40 ticks (after the 100-tick push
+in the same tick), intake box = block AABB inflated by 1 (not sphere 15),
+bread (nutrition 5, saturation modifier 0.6) = 91 source. At the Horizon
+pin the food component carries the saturation *amount* (6.0 for bread), so
+the glue converts amount / (2 * nutrition) before the formula; measured in
+game (415 before the conversion, exactly 91 after). Pedestal intake and the
+random action (mushrooms, dirt conversion) are recorded gaps in `notes.md`.

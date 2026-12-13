@@ -10,7 +10,7 @@
 #
 # Cargo's name and version are not the mod's identity: horizon-mod.toml is.
 name = "ars_nouveau"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "LGPL-3.0-only"
 description = "Ars Nouveau for Horizon: the crop-fed sourcelink, source jar and spell turret source loop"

@@ -23,6 +23,13 @@
 #  F  every carried recipe crafts in a real crafting table (id+count, grid
 #     emptied, distinctive ingredient consumed; wrong-ingredient controls empty),
 #     and the server log carries no "recipes: invalid ingredient" rejection.
+#  G  mycelial differential: eating a bread within sphere 15 of the mycelial
+#     link credits NOTHING (upstream EventHandler.eatEvent is a familiar perk;
+#     the link only eats dropped food - gate-mycelial.log P1).
+#  H  mycelial intake: one dropped bread inside the link's inflate-1 box is
+#     consumed and the linked jar rises by exactly 91 (11*5 + (int)(30*0.6*2)).
+#  I  control: a bread dropped 20 blocks from a second mycelial link is not
+#     consumed; that jar stays 0 and the bread entity remains.
 # SELFTEST=1 flips A's assertion (jar must read 0) -> FAIL + EXIT:1.
 # CONTROL=1 (with CONTROL_GAME from launcher-game.sh env) first launches the
 # unmodded game: the jar id and the `/arsnouveau` command must be unknown there.
@@ -52,11 +59,13 @@ PER_CYCLE=$((FIELD * PER_CROP))
 CAST_COST=25
 CAST_DAMAGE=5
 LINK=ars_nouveau:agronomic_sourcelink
+MYCELIAL=ars_nouveau:mycelial_sourcelink
 JAR=ars_nouveau:source_jar
 TURRET=ars_nouveau:basic_spell_turret
+BREAD_VALUE=91
 FLOOR=100
 Y=$((FLOOR + 1))
-SOURCE=0 MATURE=0 CASTS=0 SPENT=0 T=0 JAR_FILL=0
+SOURCE=0 MATURE=0 CASTS=0 SPENT=0 T=0 JAR_FILL=0 PROGRESS=0
 
 [ -x "$CTL" ] || { echo "missing horizon-ctl: $CTL" >&2; exit 1; }
 [ -n "$GAME" ] && [ -x "$GAME" ] || { echo "GAME unset/missing: run launcher-game.sh build + env first" >&2; echo "EXIT:1"; exit 1; }
@@ -146,7 +155,7 @@ info() { # info X Y Z
     say "arsnouveau info $1 $2 $3"
     INFO_LINE=$(wait_line "$pat" "$before")
     [ -n "$INFO_LINE" ] || fail "no /arsnouveau info reply for $1 $2 $3"
-    for pair in SOURCE:source MATURE:mature CASTS:casts SPENT:spent JAR_FILL:fill T:t; do
+    for pair in SOURCE:source MATURE:mature CASTS:casts SPENT:spent JAR_FILL:fill PROGRESS:progress T:t; do
         value=$(field_of "${pair#*:}")
         [ -z "$value" ] || printf -v "${pair%%:*}" '%s' "$value"
     done
@@ -176,6 +185,15 @@ mob_health() { # mob_health TYPE X Y Z — parsed health of the mob at that cell
          | select((.pos[1] - $y) < 3 and (.pos[1] - $y) > -3)
          | .health]
         | if length == 0 then empty else add end'
+}
+
+item_entities_at() { # item_entities_at X Y Z — item entities within ~1.5 blocks of the cell
+    ctl entities 64 minecraft:item | jq -r --argjson x "$1" --argjson y "$2" --argjson z "$3" '
+        [.entities[]
+         | select((.pos[0] - $x) < 1.5 and (.pos[0] - $x) > -1.5)
+         | select((.pos[2] - $z) < 1.5 and (.pos[2] - $z) > -1.5)
+         | select((.pos[1] - $y) < 2 and (.pos[1] - $y) > -2)]
+        | length'
 }
 
 health_is() { # health_is ACTUAL EXPECTED — exact within float print noise
@@ -347,6 +365,60 @@ else
     echo "  crops -> jar -> turret: $CASTS casts, $SPENT source spent, the pig was killed"
 fi
 
+echo "== G/H/I: the mycelial sourcelink eats dropped food beside it, nothing else =="
+# Station G: link (268,101,10), jar (269,101,10). Station I: link (268,101,-34), jar (269,101,-34).
+ctl command "execute in minecraft:the_end run setblock 268 $Y 10 $MYCELIAL" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 269 $Y 10 $JAR" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 268 $Y -34 $MYCELIAL" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 269 $Y -34 $JAR" >/dev/null
+ctl wait 8 >/dev/null
+case "$(block_state 268 "$Y" 10)" in "$MYCELIAL"*) ;; *) fail "the mycelial link did not place: $(block_state 268 "$Y" 10)" ;; esac
+
+echo "== G: eating bread within sphere 15 of the link credits nothing (upstream differential) =="
+ctl command "execute in minecraft:the_end run tp @s 272.5 $Y 10.5" >/dev/null
+ctl wait 4 >/dev/null
+ctl give minecraft:bread 1 >/dev/null
+ctl wait 5 >/dev/null
+ctl select minecraft:bread >/dev/null
+if ! reply=$(ctl use-item --hold 2.2); then fail "use-item (eat bread) failed: $reply"; fi
+ctl wait 160 >/dev/null
+info 268 $Y 10
+[ "${SOURCE:-x}" = 0 ] || fail "eating credited the mycelial link $SOURCE source (upstream credits nothing)"
+[ "${PROGRESS:-x}" = 0 ] || fail "eating advanced mycelial progress to $PROGRESS"
+jar_source 269 $Y 10
+[ "$SOURCE" = 0 ] || fail "eating raised the mycelial jar to $SOURCE"
+echo "  ate bread at ~4.5 blocks from the link: link source=0 progress=0, jar=0 (inert, upstream)"
+
+echo "== H: one dropped bread beside the link is worth exactly 91 source in the jar =="
+ctl command "execute in minecraft:the_end run tp @s $((X0 + 12)).5 $Y 0.5" >/dev/null
+ctl wait 4 >/dev/null
+ctl command "execute in minecraft:the_end run summon minecraft:item 268.5 101.5 11.5 {Item:{id:\"minecraft:bread\",count:1},NoGravity:1b,PickupDelay:32767s}" >/dev/null
+ctl wait 6 >/dev/null
+H_ITEMS_BEFORE=$(item_entities_at 268 "$Y" 11)
+echo "  bread entities beside the link right after the drop: $H_ITEMS_BEFORE (0 can mean a %40 intake tick already took it)" >&2
+ctl wait 220 >/dev/null
+info 268 $Y 10
+[ "${SOURCE:-x}" = 0 ] || fail "the mycelial link still holds $SOURCE after the push cycles"
+[ "${PROGRESS:-x}" = 1 ] || fail "mycelial progress is ${PROGRESS:-none}, expected 1 for one bread"
+jar_source 269 $Y 10
+[ "$SOURCE" = "$BREAD_VALUE" ] \
+    || fail "one bread raised the jar to $SOURCE, expected exactly $BREAD_VALUE (11*5 + (int)(30*0.6*2))"
+H_ITEMS_AFTER=$(item_entities_at 268 "$Y" 11)
+[ "${H_ITEMS_AFTER:-x}" = 0 ] || fail "the bread entity was not consumed ($H_ITEMS_AFTER left beside the link)"
+echo "  1 dropped bread: consumed, progress=1, jar 0 -> $SOURCE (exactly $BREAD_VALUE)"
+
+echo "== I: a bread dropped 20 blocks from a link is not consumed (control, inert) =="
+ctl command "execute in minecraft:the_end run summon minecraft:item 268.5 101.5 -13.5 {Item:{id:\"minecraft:bread\",count:1},NoGravity:1b,PickupDelay:32767s}" >/dev/null
+ctl wait 220 >/dev/null
+info 268 $Y -34
+[ "${SOURCE:-x}" = 0 ] || fail "the far mycelial link holds $SOURCE source"
+[ "${PROGRESS:-x}" = 0 ] || fail "the far link's progress is $PROGRESS"
+jar_source 269 $Y -34
+[ "$SOURCE" = 0 ] || fail "the far jar holds $SOURCE source, so intake is not range-bound"
+I_ITEMS=$(item_entities_at 268 "$Y" -14)
+[ "${I_ITEMS:-0}" -ge 1 ] || fail "the far bread entity vanished (found ${I_ITEMS:-none})"
+echo "  20 blocks away: link progress=0, jar=0, bread entity remains (inert)"
+
 echo "== F: every carried recipe crafts in a real crafting table =="
 rejected=""
 if [ -f "$HORIZON_HOME/logs/latest.log" ]; then
@@ -367,4 +439,4 @@ ctl wait 3
 [ -z "$rejected" ] || fail "the server rejected a carried recipe ingredient (see lines above)"
 echo "  no recipe ingredient was rejected at load"
 
-echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, and the crop-fed loop's turret casts, and all three carried recipes craft in a real crafting table with no rejected ingredient"
+echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, the crop-fed loop's turret casts, eating bread credits no mycelial source while one dropped bread raises its jar by exactly 91 and a bread 20 blocks away is inert, and all four carried recipes craft in a real crafting table with no rejected ingredient"
