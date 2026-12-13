@@ -1,0 +1,518 @@
+// The pure rules of the Ars Nouveau slice: source storage, the agronomic
+// sourcelink's field sampling, the jar's fill level and the spell turret's
+// cast.
+//
+// Injected into the game as `crate::game::ars_nouveau`; nothing here touches
+// the world, so `cargo test` exercises it standalone. The values and formulas
+// are upstream's, read from Ars Nouveau 1.21.1-5.13.4 (see `FINDINGS.md`).
+
+/// The link's own store: `SourcelinkTile.createDefaultStorage`'s
+/// `SourceStorage(20000, 10000, 10000, 0)`, which can never receive.
+pub const LINK_CAPACITY: i32 = 20_000;
+/// That storage's maximum extract, the most one push can move.
+pub const LINK_MAX_TRANSFER: i32 = 10_000;
+/// `SourceJarTile.createDefaultStorage`'s `SourceStorage(10000, 10000)`.
+pub const JAR_CAPACITY: i32 = 10_000;
+/// The jar's highest `fill` state (`SourceJar.fill`, `IntegerProperty 0..11`).
+pub const JAR_FILL_STEPS: u8 = 11;
+/// `AgronomicSourcelinkTile.cropGrow`'s mana for a plain crop.
+pub const SOURCE_PER_GROWTH: i32 = 20;
+/// `SourcelinkTile.tick` transfers on `gameTime % 100 == 0`.
+pub const PUSH_PERIOD: i64 = 100;
+/// `SourceUtil.canGiveSource(worldPosition, level, 5)`: a Manhattan box of 5.
+pub const PUSH_RANGE: i32 = 5;
+/// `SourcelinkTile.eventInRange`: `BlockUtil.distanceFrom(...) <= 15`.
+pub const LINK_RANGE: i32 = 15;
+/// `MethodProjectile.getDefaultManaCost()` (10) + `EffectHarm`'s (15).
+pub const CAST_COST: i32 = 25;
+/// `EffectHarm`'s `addDamageConfig(builder, 5.0)`.
+pub const CAST_DAMAGE: f32 = 5.0;
+/// The slice's projectile reach. Upstream spawns a projectile entity that can
+/// miss; this slice hits the nearest living mob within this many blocks.
+pub const TURRET_RANGE: f64 = 8.0;
+/// `SourceUtil.takeSourceMultipleWithParticles(pos, level, 10, manaCost)`.
+pub const SOURCE_RANGE: i32 = 10;
+
+/// The vanilla crops the field counts, with the `age` they are grown at
+/// (`CropBlock`'s 0..7, `BeetrootBlock`'s 0..3, `SweetBerryBushBlock`'s 0..3,
+/// `NetherWartBlock`'s 0..3, `TorchflowerCropBlock`'s 0..2,
+/// `PitcherCropBlock`'s 0..4). Ars Nouveau's own magic plants earn an extra 25
+/// source upstream (`BlockTagProvider.MAGIC_PLANTS`); this slice carries no
+/// plant of its own, so the plain 20 stands.
+const CROPS: &[(&str, u8)] = &[
+    ("minecraft:wheat", 7),
+    ("minecraft:carrots", 7),
+    ("minecraft:potatoes", 7),
+    ("minecraft:beetroots", 3),
+    ("minecraft:melon_stem", 7),
+    ("minecraft:pumpkin_stem", 7),
+    ("minecraft:sweet_berry_bush", 3),
+    ("minecraft:nether_wart", 3),
+    ("minecraft:torchflower_crop", 2),
+    ("minecraft:pitcher_crop", 4),
+];
+
+/// A source store: a jar's or a link's source, never outside `0..=capacity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Store {
+    source: i32,
+    capacity: i32,
+}
+
+impl Store {
+    /// An empty store of `capacity` source; a negative capacity reads as 0.
+    #[must_use]
+    pub fn new(capacity: i32) -> Self {
+        Self {
+            source: 0,
+            capacity: capacity.max(0),
+        }
+    }
+
+    /// The source held now.
+    #[must_use]
+    pub fn source(&self) -> i32 {
+        self.source
+    }
+
+    /// The most this store ever holds.
+    #[must_use]
+    pub fn capacity(&self) -> i32 {
+        self.capacity
+    }
+
+    /// The room left; 0 for a full store.
+    #[must_use]
+    pub fn room(&self) -> i32 {
+        self.capacity - self.source
+    }
+
+    /// Adds `amount` source and answers how much fitted.
+    pub fn insert(&mut self, amount: i32) -> i32 {
+        let accepted = amount.clamp(0, self.room());
+        self.source += accepted;
+        accepted
+    }
+
+    /// Removes up to `amount` source and answers how much came out.
+    pub fn extract(&mut self, amount: i32) -> i32 {
+        let taken = amount.clamp(0, self.source);
+        self.source -= taken;
+        taken
+    }
+}
+
+/// The jar's `fill` block state for `source`, as `SourceJarTile.updateBlock`
+/// computes it: 0 empty, 1 for anything under 1,000, then one step per 1,000,
+/// never past 11.
+#[must_use]
+pub fn fill_state(source: i32, capacity: i32) -> u8 {
+    let source = source.clamp(0, capacity.max(0));
+    if source == 0 || capacity <= 0 {
+        return 0;
+    }
+    let step = if source < 1_000 {
+        1
+    } else {
+        source / 1_000 + 1
+    };
+    step.clamp(0, i32::from(JAR_FILL_STEPS)) as u8
+}
+
+/// Pushes source from a link into a jar, as `AbstractSourceMachine.transferSource`
+/// does: the smallest of the link's transfer rate, its source and the jar's
+/// room. Answers the source moved.
+pub fn transfer(link: &mut Store, jar: &mut Store) -> i32 {
+    let rate = LINK_MAX_TRANSFER.min(link.source()).min(jar.room());
+    let taken = link.extract(rate);
+    jar.insert(taken)
+}
+
+/// Whether a link pushes on this game tick (`gameTime % 100 == 0`).
+#[must_use]
+pub fn push_due(game_time: i64) -> bool {
+    game_time.rem_euclid(PUSH_PERIOD) == 0
+}
+
+/// The source a sampled field is worth: one growth's 20 for every mature crop.
+/// Saturates rather than wrapping, so a huge farm cannot mint negative source.
+#[must_use]
+pub fn field_source(mature: usize) -> i32 {
+    i32::try_from(mature)
+        .unwrap_or(i32::MAX)
+        .saturating_mul(SOURCE_PER_GROWTH)
+}
+
+/// The `age` at which `block` is grown, if it is a crop this slice counts.
+#[must_use]
+pub fn crop_max_age(block: &str) -> Option<u8> {
+    CROPS
+        .iter()
+        .find(|(name, _)| *name == block)
+        .map(|(_, age)| *age)
+}
+
+/// Whether `block` at `age` is a crop ready to be counted: a crop of this
+/// slice's list at exactly its grown age.
+#[must_use]
+pub fn is_mature_crop(block: &str, age: Option<u8>) -> bool {
+    let Some(age) = age else {
+        return false;
+    };
+    crop_max_age(block).is_some_and(|grown| grown == age)
+}
+
+/// Every block offset within `radius` blocks of the origin (a sphere, as
+/// `BlockUtil.distanceFrom` measures), the origin itself left out.
+#[must_use]
+pub fn offsets_within(radius: i32) -> Vec<[i32; 3]> {
+    let radius = radius.max(0);
+    let limit = i64::from(radius) * i64::from(radius);
+    let mut offsets = Vec::new();
+    for x in -radius..=radius {
+        for y in -radius..=radius {
+            for z in -radius..=radius {
+                let distance = i64::from(x) * i64::from(x)
+                    + i64::from(y) * i64::from(y)
+                    + i64::from(z) * i64::from(z);
+                if distance != 0 && distance <= limit {
+                    offsets.push([x, y, z]);
+                }
+            }
+        }
+    }
+    offsets
+}
+
+/// Whether `to` lies in the Manhattan box of `radius` around `from`
+/// (`BlockPos.withinManhattan`).
+#[must_use]
+pub fn within_manhattan(from: [i32; 3], to: [i32; 3], radius: i32) -> bool {
+    let distance = (i64::from(to[0]) - i64::from(from[0])).abs()
+        + (i64::from(to[1]) - i64::from(from[1])).abs()
+        + (i64::from(to[2]) - i64::from(from[2])).abs();
+    distance <= i64::from(radius.max(0))
+}
+
+/// The first jar of `jars` the link may push into, as `SourcelinkTile.tick`
+/// takes `providers.getFirst()`: the first one inside its Manhattan box. The
+/// caller passes only jars with room, so a full jar is not a target.
+#[must_use]
+pub fn push_target(link: [i32; 3], jars: &[[i32; 3]]) -> Option<[i32; 3]> {
+    jars.iter()
+        .copied()
+        .find(|jar| within_manhattan(link, *jar, PUSH_RANGE))
+}
+
+/// A living mob as a cast sees it: its id, where it stands, and its health.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mob {
+    /// The mob's server id (`native_mobs`).
+    pub id: u32,
+    /// Its feet position.
+    pub pos: [f64; 3],
+    /// Health now.
+    pub health: f32,
+    /// Health when full; a hit cannot take more than a mob has.
+    pub max_health: f32,
+}
+
+/// The mob a cast lands on: the nearest one above no health inside the
+/// turret's reach, the lower id when two are equally near.
+#[must_use]
+pub fn cast_target(turret: [i32; 3], mobs: &[Mob]) -> Option<Mob> {
+    let reach = TURRET_RANGE * TURRET_RANGE;
+    mobs.iter()
+        .filter(|mob| mob.health > 0.0)
+        .filter_map(|mob| {
+            let dx = mob.pos[0] - f64::from(turret[0]);
+            let dy = mob.pos[1] - f64::from(turret[1]);
+            let dz = mob.pos[2] - f64::from(turret[2]);
+            let distance = dx * dx + dy * dy + dz * dz;
+            (distance <= reach).then_some((*mob, distance))
+        })
+        .min_by(|(mob, a), (other, b)| a.total_cmp(b).then(mob.id.cmp(&other.id)))
+        .map(|(mob, _)| mob)
+}
+
+/// Takes `cost` source across `jars` in the order given, as
+/// `SourceUtil.takeSourceMultiple` walks its providers: nothing is taken at all
+/// unless they hold it together, so a refusal never half-drains a roomful of
+/// jars.
+pub fn take_across(jars: &mut [Store], cost: i32) -> bool {
+    let cost = cost.max(0);
+    let available: i64 = jars.iter().map(|jar| i64::from(jar.source())).sum();
+    if available < i64::from(cost) {
+        return false;
+    }
+    let mut needed = cost;
+    for jar in jars.iter_mut() {
+        if needed == 0 {
+            break;
+        }
+        needed -= jar.extract(needed);
+    }
+    true
+}
+
+/// What Harm does to a target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hit {
+    /// The target is left with this much health.
+    Damage(f32),
+    /// The target's health ran out; it is killed rather than left at 0.
+    Kill,
+}
+
+/// `EffectHarm`'s damage against a target at `health` of at most `max_health`.
+#[must_use]
+pub fn hit(max_health: f32, health: f32) -> Hit {
+    let left = health.min(max_health) - CAST_DAMAGE;
+    if left <= 0.0 {
+        Hit::Kill
+    } else {
+        Hit::Damage(left)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_never_holds_more_than_its_capacity() {
+        let mut jar = Store::new(JAR_CAPACITY);
+        assert_eq!(jar.insert(4_000), 4_000);
+        assert_eq!(jar.insert(8_000), 6_000, "only the room left is accepted");
+        assert_eq!(jar.source(), JAR_CAPACITY);
+        assert_eq!(jar.room(), 0);
+        assert_eq!(jar.insert(1), 0, "a full jar accepts nothing");
+    }
+
+    #[test]
+    fn a_store_gives_back_only_what_it_holds() {
+        let mut link = Store::new(LINK_CAPACITY);
+        link.insert(300);
+        assert_eq!(link.extract(1_000), 300);
+        assert_eq!(link.source(), 0);
+        assert_eq!(link.extract(1), 0, "an empty store gives nothing");
+    }
+
+    #[test]
+    fn a_negative_amount_never_creates_source() {
+        let mut jar = Store::new(JAR_CAPACITY);
+        assert_eq!(jar.insert(-5), 0);
+        assert_eq!(jar.source(), 0);
+        jar.insert(100);
+        assert_eq!(jar.extract(-5), 0);
+        assert_eq!(jar.source(), 100);
+    }
+
+    #[test]
+    fn the_jar_fill_state_follows_upstream() {
+        assert_eq!(fill_state(0, JAR_CAPACITY), 0);
+        assert_eq!(fill_state(1, JAR_CAPACITY), 1);
+        assert_eq!(fill_state(999, JAR_CAPACITY), 1);
+        assert_eq!(fill_state(1_000, JAR_CAPACITY), 2);
+        assert_eq!(fill_state(5_000, JAR_CAPACITY), 6);
+        assert_eq!(fill_state(9_999, JAR_CAPACITY), 10);
+        assert_eq!(fill_state(10_000, JAR_CAPACITY), 11);
+        assert_eq!(fill_state(0, 0), 0, "a store with no capacity is empty");
+    }
+
+    #[test]
+    fn a_sourcelink_pushes_at_most_its_transfer_rate() {
+        let mut link = Store::new(LINK_CAPACITY);
+        let mut jar = Store::new(JAR_CAPACITY);
+        link.insert(12_000);
+        assert_eq!(transfer(&mut link, &mut jar), LINK_MAX_TRANSFER);
+        assert_eq!(link.source(), 2_000);
+        assert_eq!(jar.source(), LINK_MAX_TRANSFER);
+    }
+
+    #[test]
+    fn a_push_stops_at_the_jars_room() {
+        let mut link = Store::new(LINK_CAPACITY);
+        let mut jar = Store::new(JAR_CAPACITY);
+        link.insert(500);
+        jar.insert(9_800);
+        assert_eq!(transfer(&mut link, &mut jar), 200);
+        assert_eq!(link.source(), 300);
+        assert_eq!(jar.source(), JAR_CAPACITY);
+        assert_eq!(transfer(&mut link, &mut jar), 0, "a full jar takes nothing");
+    }
+
+    #[test]
+    fn the_link_moves_source_every_hundred_ticks() {
+        assert!(push_due(0));
+        assert!(push_due(100));
+        assert!(push_due(1_000));
+        assert!(!push_due(1));
+        assert!(!push_due(99));
+        assert!(!push_due(101));
+    }
+
+    #[test]
+    fn each_mature_crop_is_worth_one_growth() {
+        assert_eq!(field_source(0), 0);
+        assert_eq!(field_source(1), SOURCE_PER_GROWTH);
+        assert_eq!(field_source(81), 81 * SOURCE_PER_GROWTH);
+        assert_eq!(
+            field_source(usize::MAX),
+            i32::MAX,
+            "the sum saturates, never wraps"
+        );
+    }
+
+    #[test]
+    fn only_a_fully_grown_vanilla_crop_counts() {
+        assert!(is_mature_crop("minecraft:wheat", Some(7)));
+        assert!(!is_mature_crop("minecraft:wheat", Some(6)));
+        assert!(
+            !is_mature_crop("minecraft:wheat", None),
+            "no age, no growth"
+        );
+        assert!(is_mature_crop("minecraft:beetroots", Some(3)));
+        assert!(
+            !is_mature_crop("minecraft:beetroots", Some(7)),
+            "beetroots stop at 3"
+        );
+        assert!(is_mature_crop("minecraft:sweet_berry_bush", Some(3)));
+        assert!(
+            !is_mature_crop("minecraft:oak_log", Some(7)),
+            "a log is not a crop"
+        );
+    }
+
+    #[test]
+    fn the_field_is_sampled_within_fifteen_blocks() {
+        let near = offsets_within(LINK_RANGE);
+        assert!(near.contains(&[15, 0, 0]));
+        assert!(near.contains(&[0, -15, 0]));
+        assert!(!near.contains(&[16, 0, 0]));
+        assert!(
+            !near.contains(&[11, 11, 0]),
+            "13 does not fit 15 squared on the diagonal"
+        );
+        assert!(near.contains(&[10, 10, 0]));
+        assert_eq!(
+            near.len(),
+            14_146,
+            "every offset of a 31-cube within 15 blocks"
+        );
+        assert!(
+            !offsets_within(0).contains(&[0, 0, 0]),
+            "the link itself is not a crop"
+        );
+    }
+
+    #[test]
+    fn the_jar_search_is_a_manhattan_box_of_five() {
+        assert!(within_manhattan([0, 0, 0], [5, 0, 0], PUSH_RANGE));
+        assert!(within_manhattan([0, 0, 0], [2, 2, 1], PUSH_RANGE));
+        assert!(!within_manhattan([0, 0, 0], [6, 0, 0], PUSH_RANGE));
+        assert!(!within_manhattan([0, 0, 0], [3, 3, 0], PUSH_RANGE));
+    }
+
+    #[test]
+    fn the_link_pushes_into_the_first_jar_below_it() {
+        let link = [10, 64, 10];
+        let jars = [[30, 64, 10], [10, 63, 10], [11, 64, 10]];
+        assert_eq!(push_target(link, &jars), Some([10, 63, 10]));
+        assert_eq!(push_target(link, &[]), None);
+        assert_eq!(push_target(link, &[[40, 64, 40]]), None, "out of the box");
+    }
+
+    #[test]
+    fn the_turret_casts_at_the_nearest_living_mob() {
+        let turret = [0, 64, 0];
+        let mobs = [
+            Mob {
+                id: 7,
+                pos: [7.0, 64.0, 0.0],
+                health: 4.0,
+                max_health: 10.0,
+            },
+            Mob {
+                id: 9,
+                pos: [2.0, 64.0, 0.0],
+                health: 10.0,
+                max_health: 10.0,
+            },
+            Mob {
+                id: 11,
+                pos: [30.0, 64.0, 0.0],
+                health: 10.0,
+                max_health: 10.0,
+            },
+        ];
+        assert_eq!(cast_target(turret, &mobs).map(|mob| mob.id), Some(9));
+        assert_eq!(cast_target(turret, &[]), None);
+        assert_eq!(
+            cast_target(
+                turret,
+                &[Mob {
+                    id: 3,
+                    pos: [30.0, 64.0, 0.0],
+                    health: 10.0,
+                    max_health: 10.0,
+                }],
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn a_broken_target_is_not_cast_at() {
+        let turret = [0, 64, 0];
+        assert_eq!(
+            cast_target(
+                turret,
+                &[Mob {
+                    id: 4,
+                    pos: [2.0, 64.0, 0.0],
+                    health: -1.0,
+                    max_health: 10.0,
+                }],
+            ),
+            None,
+            "a mob at or below no health is gone"
+        );
+    }
+
+    #[test]
+    fn a_cast_is_worth_ten_and_fifteen_source() {
+        assert_eq!(CAST_COST, 25, "Projectile 10 + Harm 15");
+        assert_eq!(CAST_DAMAGE, 5.0, "EffectHarm's default damage");
+    }
+
+    #[test]
+    fn harm_takes_five_health() {
+        assert_eq!(hit(10.0, 10.0), Hit::Damage(5.0));
+        assert_eq!(hit(10.0, 6.0), Hit::Damage(1.0));
+        assert_eq!(hit(10.0, 5.0), Hit::Kill);
+        assert_eq!(hit(10.0, 2.5), Hit::Kill);
+    }
+
+    #[test]
+    fn a_cast_draws_from_every_jar_in_turn() {
+        let mut jars = [Store::new(JAR_CAPACITY), Store::new(JAR_CAPACITY)];
+        jars[0].insert(10);
+        jars[1].insert(100);
+        assert!(take_across(&mut jars, CAST_COST));
+        assert_eq!(jars[0].source(), 0);
+        assert_eq!(jars[1].source(), 85);
+    }
+
+    #[test]
+    fn a_cast_without_enough_source_takes_nothing() {
+        let mut jars = [Store::new(JAR_CAPACITY)];
+        jars[0].insert(CAST_COST - 1);
+        assert!(!take_across(&mut jars, CAST_COST));
+        assert_eq!(
+            jars[0].source(),
+            CAST_COST - 1,
+            "no jar is drained on a refusal"
+        );
+    }
+}

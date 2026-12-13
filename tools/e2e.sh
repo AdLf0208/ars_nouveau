@@ -1,0 +1,370 @@
+#!/usr/bin/env bash
+# In-game proof for the Ars Nouveau migration slice (flat native `.hmod`, pin 11cd443):
+# the crop-fed source loop, proven on the final bytes through `horizon-ctl`.
+#
+# The game is a launcher-built client carrying this package (no `--dev-mod`):
+#   ports/tools/launcher-game.sh build ars_nouveau --port ports/ars_nouveau
+#   eval "$(ports/tools/launcher-game.sh env ars_nouveau)"
+#   ports/tools/build-slot.sh run --job e2e-arsnouveau --port ports/ars_nouveau \
+#       --step e2e -- bash ports/ars_nouveau/tools/e2e.sh
+#
+# Every mod command is typed with `ctl chat "/cmd"` (the console path bypasses
+# `run_mod_command`). Arena: The End void at x=260 (no ambient item entities).
+#
+#  A  81 grown nether wart beside the link: the jar gains whole 1,620-source cycles
+#     (81 x 20), its parsed `fill` state equals source/1000+1 (cap 11), and the
+#     block state reads `fill=<that exact step>`; the link itself holds 0.
+#  B  control: a link 20 blocks from the field samples 0 crops; its jar stays 0/fill 0.
+#  C  exact cast: a jar holding exactly 25 source beside a turret and an iron golem:
+#     casts==1, spent==25, jar==0, and the golem's parsed health drops by exactly 5.0.
+#  D  control: a turret beside an EMPTY jar casts nothing; the pig's health is unchanged.
+#  E  the whole loop: station A's crop-fed jar feeds its own turret; the pig loses
+#     health (or dies) and spent == casts x 25.
+#  F  every carried recipe crafts in a real crafting table (id+count, grid
+#     emptied, distinctive ingredient consumed; wrong-ingredient controls empty),
+#     and the server log carries no "recipes: invalid ingredient" rejection.
+# SELFTEST=1 flips A's assertion (jar must read 0) -> FAIL + EXIT:1.
+# CONTROL=1 (with CONTROL_GAME from launcher-game.sh env) first launches the
+# unmodded game: the jar id and the `/arsnouveau` command must be unknown there.
+set -Eeuo pipefail
+export LC_ALL=C
+[ -z "${AN_DEBUG:-}" ] || set -x
+
+CONTROL=${CONTROL:-0}
+SELFTEST=${SELFTEST:-0}
+KEEP=${KEEP:-0}
+
+CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
+PORT=$CLONE/ports/ars_nouveau
+PIN_BIN=$CLONE/ports/_shared/bin/horizon-11cd443
+CTL=${CTL:-$PIN_BIN/horizon-ctl}
+GAME=${GAME:-}
+CONTROL_GAME=${CONTROL_GAME:-}
+RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
+SOCK=${SOCK:-/tmp/opencode/ars_nouveau-e2e.sock}
+SCRATCH_PARENT=${E2E_TMP:-/tmp/opencode}
+WORLD=ArsNouveauE2E
+CONTROL_WORLD=ArsNouveauControl
+X0=260
+FIELD=81
+PER_CROP=20
+PER_CYCLE=$((FIELD * PER_CROP))
+CAST_COST=25
+CAST_DAMAGE=5
+LINK=ars_nouveau:agronomic_sourcelink
+JAR=ars_nouveau:source_jar
+TURRET=ars_nouveau:basic_spell_turret
+FLOOR=100
+Y=$((FLOOR + 1))
+SOURCE=0 MATURE=0 CASTS=0 SPENT=0 T=0 JAR_FILL=0
+
+[ -x "$CTL" ] || { echo "missing horizon-ctl: $CTL" >&2; exit 1; }
+[ -n "$GAME" ] && [ -x "$GAME" ] || { echo "GAME unset/missing: run launcher-game.sh build + env first" >&2; echo "EXIT:1"; exit 1; }
+[ -d "$RES/assets" ] || { echo "missing prepared resources: $RES" >&2; exit 1; }
+# The launcher game must carry this mod: the stub loads libars_nouveau.so
+# beside it, and this port's block id is compiled into that library (the stub
+# itself carries no mod strings).
+MOD_SO="$(dirname "$GAME")/libars_nouveau.so"
+[ -f "$MOD_SO" ] || MOD_SO=$GAME
+strings -a "$MOD_SO" | grep -F 'ars_nouveau:agronomic_sourcelink' >/dev/null \
+    || { echo "FAIL: $MOD_SO is not this port's mod library (no ars_nouveau in it)" >&2; echo "EXIT:1"; exit 1; }
+
+mkdir -p "$SCRATCH_PARENT"
+SCRATCH=$(mktemp -d "$SCRATCH_PARENT/ars_nouveau-home.XXXXXX")
+export HORIZON_HOME=$SCRATCH/game
+export HORIZON_LAUNCHER_HOME=$SCRATCH/launcher
+export XDG_DATA_HOME=$SCRATCH/data
+export XDG_CONFIG_HOME=$SCRATCH/config
+export HORIZON_NO_AUDIO=1 HORIZON_LAUNCHER_NO_SELF_UPDATE=1
+mkdir -p "$(dirname "$SOCK")" "$XDG_CONFIG_HOME"
+rm -f "$SOCK"
+
+ctl() { "$CTL" --socket "$SOCK" "$@"; }
+say() { ctl chat "/$1" >/dev/null; }
+# Dump first, verdict last: check-slice reads the verdict from the log tail.
+fail() { ctl logs --lines 40 >&2 || true; echo "FAIL: $*" >&2; exit 1; }
+on_error() { ctl logs --lines 40 >&2 || true; echo "FAIL: line $1: '$2' exited $?" >&2; }
+trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
+
+cleanup() {
+    local status=$?
+    ctl quit >/dev/null 2>&1 || true
+    sleep 1
+    if [ "$KEEP" = 1 ]; then
+        echo "kept scratch: $SCRATCH" >&2
+    else
+        rm -rf "$SCRATCH" 2>/dev/null || true
+    fi
+    echo "EXIT:$status"
+}
+trap cleanup EXIT
+
+launch() { # launch GAME WORLD
+    local game=$1 world=$2
+    rm -f "$SOCK"
+    cd "$SCRATCH"
+    echo "  launch: $(basename "$game") world=$world (no --dev-mod: the package carries its content)" >&2
+    "$CTL" --socket "$SOCK" launch --game "$game" --world "$world" --seed 20261105 \
+        --creative --offscreen --wait --resources "$RES" >/dev/null
+    ctl wait-ready 120 >/dev/null
+    ctl wait 40
+}
+
+block_state() { ctl block "$1" "$2" "$3" | jq -r '.state // .name // .block // empty'; }
+
+fill_for() { # fill_for SOURCE — SourceJarTile.updateBlock, capped 11
+    local step=0
+    if [ "$1" -gt 0 ]; then
+        if [ "$1" -lt 1000 ]; then step=1; else step=$(( $1 / 1000 + 1 )); fi
+    fi
+    [ "$step" -gt 11 ] && step=11
+    echo "$step"
+}
+
+# Chat delivery lags; snapshot the reply-line count before sending, then poll
+# for a NEW line (naturesaura pattern). Prefix is the machine line at this pos.
+snap_count() { ctl messages 40 | jq -r '.chat[]' | grep -c -F "$1" || true; }
+wait_line() { # wait_line PREFIX BEFORE
+    local pat=$1 before=$2 now msgs line="" tries=0
+    while [ "$tries" -lt 120 ]; do
+        ctl wait 2 >/dev/null
+        msgs=$(ctl messages 40 | jq -r '.chat[]')
+        line=$(grep -F "$pat" <<<"$msgs" | head -1 || true)
+        now=$(grep -c -F "$pat" <<<"$msgs" || true)
+        [ "$now" -gt "$before" ] && break
+        tries=$((tries + 1))
+    done
+    echo "$line"
+}
+
+field_of() { sed -n "s/.* $1=\([-0-9]*\).*/\1/p" <<<"$INFO_LINE" | head -1; }
+
+# `/arsnouveau info X Y Z`: parse key=value fields into SOURCE/MATURE/CASTS/SPENT/JAR_FILL/T.
+info() { # info X Y Z
+    local pat="at [$1, $2, $3]:" before value
+    before=$(snap_count "$pat")
+    say "arsnouveau info $1 $2 $3"
+    INFO_LINE=$(wait_line "$pat" "$before")
+    [ -n "$INFO_LINE" ] || fail "no /arsnouveau info reply for $1 $2 $3"
+    for pair in SOURCE:source MATURE:mature CASTS:casts SPENT:spent JAR_FILL:fill T:t; do
+        value=$(field_of "${pair#*:}")
+        [ -z "$value" ] || printf -v "${pair%%:*}" '%s' "$value"
+    done
+    echo "  $INFO_LINE" >&2
+}
+
+jar_source() { info "$1" "$2" "$3"; [ -n "${SOURCE:-}" ] || fail "the jar at $1 $2 $3 answered no source"; }
+
+set_source() { # set_source X Y Z AMOUNT
+    local pat="Ars machine" before line
+    before=$(snap_count "$pat")
+    say "arsnouveau source $1 $2 $3 $4"
+    line=$(wait_line "source=$4" "$before")
+    case "$line" in
+        *"Ars machine"*"source=$4"*) ;;
+        *) fail "/arsnouveau source $1 $2 $3 $4 answered '$line'" ;;
+    esac
+    echo "  $line" >&2
+}
+
+mob_health() { # mob_health TYPE X Y Z — parsed health of the mob at that cell (empty if gone)
+    ctl entities 64 "$1" | jq -r --argjson x "$2" --argjson y "$3" --argjson z "$4" '
+        [.entities[]
+         | select(.kind == "mob")
+         | select((.pos[0] - $x) < 2 and (.pos[0] - $x) > -2)
+         | select((.pos[2] - $z) < 2 and (.pos[2] - $z) > -2)
+         | select((.pos[1] - $y) < 3 and (.pos[1] - $y) > -3)
+         | .health]
+        | if length == 0 then empty else add end'
+}
+
+health_is() { # health_is ACTUAL EXPECTED — exact within float print noise
+    awk -v a="$1" -v e="$2" 'BEGIN { d = a - e; if (d < 0) d = -d; exit !(d < 0.001) }'
+}
+
+arena() {
+    ctl command "execute in minecraft:the_end run tp @s $((X0 + 12)).5 $Y 0.5" >/dev/null
+    local loaded=false i
+    for i in $(seq 1 120); do
+        ctl wait 5 >/dev/null
+        if [ "$(ctl block "$X0" "$FLOOR" 0 | jq -r '.loaded // false')" = true ]; then
+            loaded=true; break
+        fi
+    done
+    [ "$loaded" = true ] || fail "the End arena chunk never loaded"
+    ctl command "execute in minecraft:the_end run fill $((X0 - 8)) $FLOOR -36 $((X0 + 32)) $FLOOR 14 minecraft:stone" >/dev/null
+    ctl wait 6 >/dev/null
+    ctl command "execute in minecraft:the_end run fill $((X0 - 8)) $Y -36 $((X0 + 32)) $((Y + 8)) 14 minecraft:air" >/dev/null
+    ctl wait 6 >/dev/null
+    ctl command "execute in minecraft:the_end run kill @e[type=!player]" >/dev/null
+    ctl command "execute in minecraft:the_end run tp @s $((X0 + 12)).5 $Y 0.5" >/dev/null
+    ctl wait 10
+    [ "$(block_state "$X0" "$FLOOR" 0)" = "minecraft:stone" ] || fail "the arena floor is not stone"
+    [ "$(block_state "$X0" "$Y" 0)" = "minecraft:air" ] || fail "the arena air above the floor is not air"
+}
+
+field() {
+    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $FLOOR -4 $((X0 + 4)) $FLOOR 4 minecraft:soul_sand" >/dev/null
+    ctl wait 4 >/dev/null
+    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $Y -4 $((X0 + 4)) $Y 4 minecraft:nether_wart[age=3]" >/dev/null
+    ctl wait 4 >/dev/null
+    [ "$(block_state "$X0" "$Y" 0)" = "minecraft:nether_wart[age=3]" ] || fail "the wart field did not fill: $(block_state "$X0" "$Y" 0)"
+    ctl command "execute in minecraft:the_end run setblock $X0 $Y 6 $LINK" >/dev/null
+    ctl command "execute in minecraft:the_end run setblock $((X0 + 1)) $Y 6 $JAR" >/dev/null
+    ctl wait 4 >/dev/null
+    case "$(block_state "$X0" "$Y" 6)" in "$LINK"*) ;; *) fail "the sourcelink did not place: $(block_state "$X0" "$Y" 6)" ;; esac
+    case "$(block_state "$((X0 + 1))" "$Y" 6)" in "$JAR"*) ;; *) fail "the jar did not place: $(block_state "$((X0 + 1))" "$Y" 6)" ;; esac
+}
+
+control_leg() {
+    echo "== control: the unmodded game must not know the jar id or the command =="
+    [ -n "$CONTROL_GAME" ] && [ -x "$CONTROL_GAME" ] || { echo "  CONTROL_GAME unset; skipping control leg" >&2; return 0; }
+    launch "$CONTROL_GAME" "$CONTROL_WORLD"
+    arena
+    ctl command "execute in minecraft:the_end run setblock $X0 $Y 0 $JAR" >/dev/null 2>&1 || true
+    ctl wait 4 >/dev/null
+    local name
+    name=$(block_state "$X0" "$Y" 0)
+    [ "$name" = "minecraft:air" ] || fail "the control game holds $name, so the jar id was known without the package"
+    ctl command "give @s $JAR 1" >/dev/null 2>&1 || true
+    ctl wait 4 >/dev/null
+    ctl inventory | jq -e '[.hotbar[], .main[] | select(.item != null) | .item | select(startswith("ars_nouveau:"))] | length == 0' >/dev/null \
+        || fail "the control game gave an ars_nouveau item without the package"
+    echo "  without the package: no jar block, no ars_nouveau item"
+    ctl quit >/dev/null 2>&1 || true
+    sleep 2
+}
+
+echo "== launch (The End arena, launcher game carrying ars_nouveau.hmod) =="
+if [ "$CONTROL" = 1 ]; then control_leg; fi
+launch "$GAME" "$WORLD"
+arena
+
+ctl command "give @s $JAR 1" >/dev/null
+ctl wait 4 >/dev/null
+ctl inventory | jq -e '[.hotbar[], .main[] | select(.item != null) | .item | select(startswith("ars_nouveau:"))] | length >= 1' >/dev/null \
+    || fail "the jar item did not register: $(ctl inventory | jq -c '{hotbar,main}')"
+
+echo "== A: 81 grown crops are worth 1,620 source a cycle, and the jar shows it =="
+field
+ctl wait 220 >/dev/null
+info $X0 $Y 6
+[ "$MATURE" = "$FIELD" ] || fail "the link samples $MATURE crops, expected $FIELD"
+[ "$SOURCE" = 0 ] || fail "the link still holds $SOURCE source: it pushes what it samples"
+jar_source $((X0 + 1)) $Y 6
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting the jar holds 0)"
+    [ "$SOURCE" = 0 ] || fail "selftest: the jar holds $SOURCE source, so the field is doing work"
+fi
+[ "$SOURCE" -gt 0 ] || fail "the jar took no source from an 81-crop field"
+[ $((SOURCE % PER_CYCLE)) -eq 0 ] \
+    || fail "the jar holds $SOURCE, not a whole number of 1,620-source cycles"
+WANT_FILL=$(fill_for "$SOURCE")
+[ "$JAR_FILL" = "$WANT_FILL" ] \
+    || fail "the jar's fill is $JAR_FILL, expected $WANT_FILL for $SOURCE source"
+[ "$(block_state "$((X0 + 1))" "$Y" 6)" = "$JAR[fill=$WANT_FILL]" ] \
+    || fail "the block state says $(block_state "$((X0 + 1))" "$Y" 6), expected fill=$WANT_FILL"
+echo "  $((SOURCE / PER_CYCLE)) cycles: the jar holds $SOURCE source, fill=$JAR_FILL (exact)"
+
+echo "== B: a link 20 blocks from the field samples nothing (control, inert) =="
+ctl command "execute in minecraft:the_end run setblock $((X0 + 20)) $Y 6 $LINK" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((X0 + 21)) $Y 6 $JAR" >/dev/null
+ctl wait 220 >/dev/null
+info $((X0 + 20)) $Y 6
+[ "$MATURE" = 0 ] || fail "the link far from the field samples $MATURE crops"
+[ "$SOURCE" = 0 ] || fail "the link far from the field holds $SOURCE source"
+jar_source $((X0 + 21)) $Y 6
+[ "$SOURCE" = 0 ] || fail "the far jar holds $SOURCE source, so the field is not what fed station 1"
+[ "$JAR_FILL" = 0 ] || fail "the far jar shows fill=$JAR_FILL"
+echo "  20 blocks away: mature=0, jar=0, fill=0 (inert)"
+
+echo "== C: exactly one paid cast — jar 25 -> 0, casts 1, health drops exactly 5.0 =="
+ctl command "execute in minecraft:the_end run kill @e[type=!player]" >/dev/null
+ctl wait 3 >/dev/null
+ctl command "execute in minecraft:the_end run setblock $X0 $Y -14 $TURRET" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((X0 + 1)) $Y -14 $JAR" >/dev/null
+ctl command "execute in minecraft:the_end run summon minecraft:iron_golem $X0 $Y -11 {NoAI:1b,Silent:1b}" >/dev/null
+ctl wait 8 >/dev/null
+C_HEALTH_BEFORE=$(mob_health minecraft:iron_golem "$X0" "$Y" -11)
+[ -n "$C_HEALTH_BEFORE" ] || fail "the golem beside the turret is missing"
+info $X0 $Y -14
+[ "${CASTS:-0}" = 0 ] || fail "the turret already cast ${CASTS:-0} times with no source"
+set_source $((X0 + 1)) $Y -14 25
+# Poll until the single cast lands and the jar is drained; with exactly 25 in
+# the jar the turret can never cast twice, so the post-reads are one state.
+for _ in $(seq 1 40); do
+    info $X0 $Y -14
+    if [ "${CASTS:-0}" = 1 ]; then break; fi
+    ctl wait 5 >/dev/null
+done
+[ "${CASTS:-0}" = 1 ] || fail "the turret cast ${CASTS:-0} times on exactly 25 source, expected 1"
+[ "$SPENT" = 25 ] || fail "the turret spent $SPENT for one cast, expected 25"
+ctl wait 10 >/dev/null
+jar_source $((X0 + 1)) $Y -14
+[ "$SOURCE" = 0 ] || fail "the jar holds $SOURCE after one 25-source cast, expected 0"
+C_HEALTH_AFTER=$(mob_health minecraft:iron_golem "$X0" "$Y" -11)
+[ -n "$C_HEALTH_AFTER" ] || fail "the golem vanished after one cast"
+WANT_HEALTH=$(awk -v b="$C_HEALTH_BEFORE" 'BEGIN { printf "%s", b - 5.0 }')
+health_is "$C_HEALTH_AFTER" "$WANT_HEALTH" \
+    || fail "one Harm took $C_HEALTH_BEFORE -> $C_HEALTH_AFTER health, expected exactly -5.0"
+echo "  1 cast: spent=25, jar 25 -> 0, golem $C_HEALTH_BEFORE -> $C_HEALTH_AFTER hp (exactly -5.0)"
+
+echo "== D: a turret beside an empty jar casts nothing and hurts nobody (control, inert) =="
+ctl command "execute in minecraft:the_end run setblock $X0 $Y -30 $TURRET" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((X0 + 1)) $Y -30 $JAR" >/dev/null
+ctl command "execute in minecraft:the_end run summon minecraft:pig $X0 $Y -27 {NoAI:1b,Silent:1b}" >/dev/null
+ctl wait 8 >/dev/null
+D_HEALTH_BEFORE=$(mob_health minecraft:pig "$X0" "$Y" -27)
+[ -n "$D_HEALTH_BEFORE" ] || fail "the pig beside the empty-jar turret is missing"
+ctl wait 40 >/dev/null
+info $X0 $Y -30
+[ "${CASTS:-0}" = 0 ] || fail "the turret cast $CASTS times with no source"
+[ "${SPENT:-x}" = 0 ] || fail "the turret spent $SPENT with no source"
+jar_source $((X0 + 1)) $Y -30
+[ "$SOURCE" = 0 ] || fail "the empty jar holds $SOURCE source"
+D_HEALTH_AFTER=$(mob_health minecraft:pig "$X0" "$Y" -27)
+[ "$D_HEALTH_AFTER" = "$D_HEALTH_BEFORE" ] \
+    || fail "the pig lost health ($D_HEALTH_BEFORE -> $D_HEALTH_AFTER) with no source to pay for it"
+echo "  no source: 0 casts, pig untouched at $D_HEALTH_AFTER hp (inert)"
+
+echo "== E: the whole loop — station A's crop-fed jar feeds its own turret =="
+ctl command "execute in minecraft:the_end run summon minecraft:pig $((X0 - 2)) $Y 9 {NoAI:1b,Silent:1b}" >/dev/null
+ctl wait 8 >/dev/null
+E_HEALTH_BEFORE=$(mob_health minecraft:pig "$((X0 - 2))" "$Y" 9)
+[ -n "$E_HEALTH_BEFORE" ] || fail "the pig beside station 1's turret is missing"
+ctl command "execute in minecraft:the_end run setblock $((X0 - 2)) $Y 6 $TURRET" >/dev/null
+ctl wait 200 >/dev/null
+info $((X0 - 2)) $Y 6
+[ "${CASTS:-0}" -gt 0 ] || fail "the turret of the crop-fed loop never cast"
+[ "$SPENT" -eq $((CASTS * CAST_COST)) ] \
+    || fail "the loop's turret spent $SPENT for $CASTS casts"
+E_HEALTH_AFTER=$(mob_health minecraft:pig "$((X0 - 2))" "$Y" 9)
+if [ -n "$E_HEALTH_AFTER" ]; then
+    awk -v before="$E_HEALTH_BEFORE" -v after="$E_HEALTH_AFTER" 'BEGIN { exit !(after < before) }' \
+        || fail "the loop's pig took no harm ($E_HEALTH_BEFORE -> $E_HEALTH_AFTER)"
+    echo "  crops -> jar -> turret: $CASTS casts, $SPENT source spent, pig $E_HEALTH_BEFORE -> $E_HEALTH_AFTER hp"
+else
+    echo "  crops -> jar -> turret: $CASTS casts, $SPENT source spent, the pig was killed"
+fi
+
+echo "== F: every carried recipe crafts in a real crafting table =="
+rejected=""
+if [ -f "$HORIZON_HOME/logs/latest.log" ]; then
+    rejected=$(grep -a "recipes: invalid ingredient" "$HORIZON_HOME/logs/latest.log" || true)
+fi
+if [ -n "$rejected" ]; then
+    echo "  the server rejected these ingredients at load:" >&2
+    echo "$rejected" | sed 's/^/  /' >&2
+fi
+ctl command "gamemode survival @s" >/dev/null
+ctl command "clear @s" >/dev/null
+python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" $((X0 + 24)) "$Y" -20 \
+    || fail "the crafting-table recipe check failed"
+ctl close >/dev/null 2>&1 || true
+ctl command "gamemode creative @s" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 3
+[ -z "$rejected" ] || fail "the server rejected a carried recipe ingredient (see lines above)"
+echo "  no recipe ingredient was rejected at load"
+
+echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, and the crop-fed loop's turret casts, and all three carried recipes craft in a real crafting table with no rejected ingredient"

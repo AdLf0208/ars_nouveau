@@ -1,0 +1,302 @@
+# ars_nouveau — slice 1: the source loop (sourcelink → jar → turret)
+
+| | |
+|---|---|
+| Pack row | Ars Nouveau, `content`, tier `deep`, core, P0 |
+| Mod version | 1.21.1-5.13.4 (`ars_nouveau-1.21.1-5.13.4.jar`, SHA-1 `50d71220…db0a`, kept in `../_shared/licence-cache/`) |
+| Upstream | <https://github.com/baileyholl/Ars-Nouveau>, commit `d2d1401cff26fbe7c9a40b063a21aafbdb911496` |
+| Pin | Horizon `1d63e0a5…` (slice 1) — **superseded 2026-12-13 by `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` + mixins `e59da909…`; see the migration section at the end** |
+| Licence | **code LGPL-3.0-only; assets ARR → assets-ARR split (2026-12-13): regenerate every asset, 0 jar bytes; first publication via orchestrator. Slice-1 rank-4 wording below is superseded history** (`LICENSE-NOTICE.md`) |
+| Approach (`horizon/docs/modpacks.md`) | `deep` tier → behaviour port with the AE2 content-in-bundle pattern: a machines-shaped slice (block entities, ticks, a paid resource) with the smallest honest content carry |
+
+> **Licence: the brief's premise does not hold.** The brief calls this mod
+> "GPL-3.0-only, copyleft, publishable with the full GPL text". That is what
+> `neoforge.mods.toml` says; the jar's own `META-INF/LICENSE.txt` adds a clause
+> the manifest does not carry: *"All assets including textures and models are All
+> Rights Reserved … You may not redistribute or modify any of the assets."*
+> Under ARCHITECTURE.md §8 that makes the port **rank 4, local-only forever** —
+> no registry entry, no release, no PR — regardless of the maintainer's copyleft
+> approval. It was built because the orchestrator dispatched it explicitly (the
+> ARR rule's exception (c)); `LICENSE-NOTICE.md` quotes the file and records what
+> would be needed to publish it lawfully (the author's permission, or assets
+> authored here). **Do not submit this port anywhere.**
+
+## Why this slice
+
+The mod is one of the largest in the pack (10,289 jar entries, 201 blockstates,
+448 glyph item models, 716 recipes). The brief asks for **one spell/ritual loop
+with its mana source**, chosen from the jar's inventory. The loop that closes in
+three blocks — a crop-fed sourcelink, the jar that stores source, and a turret
+that spends it on a real glyph cost — needs no glyph matrix, no ritual tablet and
+no client screen. `FINDINGS.md` §2 records what was rejected and why.
+
+## Class / tier and the shape taken
+
+`deep` is right: the slice needs block entities with server ticks, cross-block-
+entity state (the link pushes into the jar, the turret draws from it), a
+`Game`-side cast that harms a mob, and a visible block state (`fill`) driven from
+the block entity's own tick. It is neither `data` (it is all behaviour) nor
+`client` (nothing here draws).
+
+## The rules, and where they come from
+
+| Rule | Value | Upstream |
+|---|---|---|
+| A grown crop is worth | 20 source | `AgronomicSourcelinkTile.cropGrow` |
+| The field is sampled within | 15 blocks (sphere) | `SourcelinkTile.eventInRange` |
+| A link pushes every | 100 game ticks | `SourcelinkTile.tick` |
+| …to a jar within | Manhattan 5 | `SourceUtil.canGiveSource(pos, level, 5)` |
+| Link store | 20,000, never receives | `SourcelinkTile.createDefaultStorage` |
+| Jar store | 10,000 | `SourceJarTile.createDefaultStorage` |
+| Jar `fill` | 0 empty, 1 under 1,000, `source/1000+1`, cap 11 | `SourceJarTile.updateBlock`, `SourceJar.fill` |
+| Cast cost | 25 (Projectile 10 + Harm 15) | `MethodProjectile`, `EffectHarm` |
+| …drawn from jars within | Manhattan 10 | `BasicSpellTurretTile.shootSpell` |
+| Harm damage | 5.0 | `EffectHarm.addDamageConfig(builder, 5.0)` |
+| Turret reach | 8 blocks, direct hit | **port's** (`FINDINGS.md` §5: no projectile spawn) |
+
+## Hooks (all stamped at the pin)
+
+| Hook (API) | Helper | What it does |
+|---|---|---|
+| `block_entity` (15) | `block_entity.rs` | the sourcelink, jar and turret get a block entity |
+| `block_entity_ticks` (15) | `block_entity_ticks.rs` | they tick on the server |
+| `block_entity_tick` (17) | `block_entity_tick.rs` | jar: `fill` state + registration; link: sample + push; turret: cast |
+| `register_commands` (8) | `register_commands.rs` | `/arsnouveau info\|source` |
+| `perform_command` (8) | `perform_command.rs` | runs them for the acting player |
+| `content_root` (bindings as AE2/charginggadgets) | `embedded_content.rs` | writes the embedded `.hmod` and adds it to the dev list |
+
+Helpers used inside those: `native_mod_block_entity`, `native_change_mod_block_entity`
+(API 18, cross-block-entity source), `native_set_block_property_with` (API 24/33
+flags), `native_mobs` / `native_set_mob_health` / `native_kill_mob` (API 37),
+`native_feedback`, `native_set_block` (only through the commands and the e2e).
+
+## Slice boundary
+
+In: the three blocks, their block entities and ticks, source storage and transfer,
+the field sampling, the jar's `fill` state, the paid cast, `/arsnouveau info|source`,
+and the content half (blocks, items, carried blockstates/models/textures, loot,
+recipes, lang, pickaxe tag) embedded in the `.hnmod`.
+
+Out, with reasons, in `FINDINGS.md` §4 (other sourcelinks, glyphs/spell book,
+rituals, Archwood, entities, logistics, item fill model, GeckoLib animation,
+waterlogging/comparator, the charm/familiar systems).
+
+## Deviations from upstream (full table in `FINDINGS.md` §5)
+
+1. **A sampled field, not a growth event**: the pin has no crop-growth hook, and
+   `random_tick` runs *before* growth and on `GameLevel` (which cannot write a
+   mod block entity). The link samples its sphere every cycle and awards
+   `grown crops × 20`. Faster and steadier than upstream; deterministic for tests.
+2. **A direct hit, not a projectile entity**: no mod projectile spawn exists.
+3. **The turret has no facing** (a sphere).
+4. **A jar registry** (each jar registers itself) instead of a world scan of
+   Manhattan 10 every tick.
+5. **Vanilla recipe ingredients** (`c:` tags and `ars_nouveau:archwood_slab` are
+   not carried).
+6. **Full-cube collision**, no waterlogging, no comparator output.
+7. **The jar item shows its empty model** (no conditional item property here).
+
+## API gaps this slice hit (issue-shaped, `FINDINGS.md` §6)
+
+- **No crop-growth event hook** (`CropGrowEvent.Post`): the reason for deviation 1.
+- **No way to spawn a mod projectile**: the reason for deviation 2.
+- **No damage source** on `native_set_mob_health`/`native_kill_mob`: no armour,
+  no invulnerability frames, no knockback, no death message.
+
+## Verification
+
+Everything below was run in this session; each row names the artefact that holds
+the proof.
+
+| Step | Command | Result |
+|---|---|---|
+| Runtime TDD (red) | `cargo test --offline` in the port, before the runtime existed | **red**: 91 compile errors (`Store`, `fill_state`, `transfer`, `push_due`, `field_source`, `cast_target`, `hit`, … not found) — the log of the first run is in the session transcript |
+| Runtime TDD (green) | `cargo test --offline` | **18 passed, 0 failed** (re-run after `cargo fmt`: same 18) |
+| Staged plan | `python3 tools/horizon.py stage` | exit 0, `stage_changed: true`, pin `1d63e0a` |
+| Game-crate compile | `python3 tools/horizon.py check` | `cargo_exit: 0` (`target/horizon-check.log`) |
+| Embedded tests | `python3 tools/horizon.py test` (`game::ars_nouveau::tests`) | `cargo_exit: 0` (`target/horizon-test.log`) |
+| Warnings | `grep -c warning target/horizon-check.log` after the cleanup | **0** (the first check had 4 dead-code warnings — `Store::capacity`, `manhattan_offsets`, `can_cast`, `pay_for_cast` — removed rather than silenced) |
+| Content package | `cargo-horizon-mod build` + `check` | `no code: content only`; **28,221 B**, SHA-256 `83f62e2789a44614b83e464fd1422b4ac232a48885aa3dfd87a1e46f35bf3258`, **39 entries** |
+| Formatting + lints | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` | both exit 0; `cargo fmt` was applied once after the game runs (whitespace only), then the suite and the package were rebuilt |
+| Code package | `tools/package.py` (which refuses a stale embedded copy) | **35,592 B**, SHA-256 `8af91ba8c12ee7db672a2958596208965f38bdf2cfa8b400ae300af2e5c203ee`, **11 entries**, embeds `data/ars_nouveau-content.hmod` |
+| Game run, default mode | `build-slot.sh e2e -- tools/e2e.sh`, binary from that lease's own build | **PASS + `EXIT:0`** — `_shared/evidence/ars_nouveau/e2e-1.log` (legs A–E) |
+| Game run, one-file install | `EMBEDDED=1 tools/e2e.sh` | **PASS + `EXIT:0`** — `e2e-2-embedded.log`: the control launch (no embedded file) knows no id; the bundle writes `ars_nouveau-embedded-content.hmod` (28,221 B) byte-identical to `content/ars_nouveau.hmod`; legs A–E pass with **no `--dev-mod`** |
+| Negative leg | `SELFTEST=1 tools/e2e.sh` | **FAIL + `EXIT:1`** — `e2e-3-selftest.log`: leg A's flipped assertion reads `the jar holds 3240 source, so the field is doing work`, proving the scenario can fail |
+| Log gate | `python3 ports/tools/check-e2e-logs.py ars_nouveau --strict` | `3 logs, 3 ok, missing-exit 0, bad-exit 0` |
+| Skills gate | `python3 ports/tools/check-skills.py --notes ports/ars_nouveau` | PASS (this file's `Skills:` line) |
+
+**Provenance of the game runs.** `e2e-1.log` is the final default-mode run: it
+went through the slot registry and forwarded to the second machine, which rebuilt
+the port's game binary in that lease (`build-slot: slot 3/6`, `EXIT:0`). The
+embedded and selftest legs ran the **same binary a following lease built for this
+port** (`ports/_shared/build-slots/slot-2/target/fast/horizon-client`, 16:21;
+`strings` finds `ars_nouveau:agronomic_sourcelink` in it, and `tools/e2e.sh`
+refuses a binary without this port's ids), pinned by absolute path: no build ran
+and no cache was written by those two. The reason is infrastructure, not the
+port — the shared stage/target churn of 2026-11-10 (two jobs in one slot, the
+`could not parse/generate dep info (os error 2)` failure, a runner edited under
+the wave) made repeated builds unreliable for an hour. All three logs are the
+current script: the field is grown nether wart, because wheat pops in the End
+when a neighbour update reaches it (one run sampled 80 of 81 crops).
+
+Transcript highlights (from the embedded run, the current script):
+
+```
+control: without the embedded file: no jar block, no ars_nouveau item
+embedded content: 28221 B at …/.horizon-cache/ars_nouveau-embedded-content.hmod, identical to content/ars_nouveau.hmod
+Agronomic sourcelink at [260, 101, 6]: source=0/20000 mature=81 t=361
+Source jar at [261, 101, 6]: source=3240/10000 fill=4
+Agronomic sourcelink at [280, 101, 6]: source=0/20000 mature=0 t=609
+Source jar at [281, 101, 6]: source=0/10000 fill=0
+Spell turret at [260, 101, -14]: casts=26 spent=650 t=680
+Source jar at [261, 101, -14]: source=1350/10000 fill=2
+Spell turret at [260, 101, -30]: casts=0 spent=0 t=771
+Spell turret at [258, 101, 6]: casts=2 spent=50 t=1007
+PASS: …
+EXIT:0
+```
+
+That is upstream's arithmetic visible in game: 81 grown crops × 20 = 1,620 source
+a 100-tick cycle (3,240 after two), the `fill` state `3240/1000+1 = 4`, nothing
+for a link 20 blocks from the field, `source + spent = 2000` for the turret
+(1,350 + 650), no casts and an untouched pig with an empty jar, and the crop-fed
+loop's own turret killing its pig in 2 casts (50 source).
+
+## Port tooling that had to change (`tools/horizon.py`)
+
+The campaign's shared-slot churn hit this port and the tool now defends against
+it, which is worth knowing before the next slice:
+
+- the runner deletes `stage/modded` before a lease, but the mixin CLI publishes
+  only the files it transformed — the port's copy fills in the pin's untouched
+  files afterwards, or cargo cannot find `crates/horizon-client/src/main.rs`;
+- a shared target can hold another port's `fast/horizon-client` while cargo calls
+  the crate fresh, so the two entry files get a fresh mtime before the build, and
+  `tools/e2e.sh` refuses a binary without this port's ids;
+- cargo dep-info files that name paths which no longer exist are dropped before a
+  build (the `could not parse/generate dep info` failure).
+
+## Gaps left for the next slice
+
+- The other four sourcelinks (mycelial needs food values, volcanic smelting burn
+  times, alchemical potions, vitalic mob age).
+- The jar's other machinery: waterlogging, comparator output, hopper interaction,
+  and the item's fill model.
+- Any of the spell system proper (glyphs, spell book, turret spell configuration),
+  which is what this slice deliberately does not attempt.
+- A `crop_grow` hook (upstream issue shape in `FINDINGS.md` §6) would replace the
+  sampled field and make the rate exactly upstream's.
+
+Skills: superpowers/using-superpowers,brainstorming,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Migration slice (2026-12-13): retired `.hnmod` at `1d63e0a` → native `.hmod` at `11cd443`
+
+Pin: Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` + horizon-mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, `api = "0.2"`, game 26.3. Evidence:
+`ports/_shared/evidence/ars_nouveau/repin-11cd443/` (`gate.log`, `sdk-*.log`,
+`launcher-build.log`, `provenance.log`, `e2e-default.log`, `e2e-selftest.log`).
+
+**Licence split superseding the old rank-4 wording above.**
+`python3 var/autopilot/dispatch-gate.py ars_nouveau` exits **0**:
+*"licence -> assets-ARR only, code=LGPL-3.0-only: port mechanics, regenerate
+every asset (0 bytes from the jar)"*; *"registry -> not on main: a first
+publication"*. The 2026-11-21 assets-ARR ruling supersedes slice 1's
+rank-4/local-only wording (kept above as history). Code is LGPL-3.0-only;
+**every asset is regenerated** by `tools/gen_assets.py` (procedural PNG
+textures, cube models, blockstates, items, lang, block declarations, loot,
+recipes, tag, `icon.png`). Measured against the jar
+(`ports/_shared/licence-cache/ars_nouveau-1.21.1-5.13.4.jar`, 10,289 entries):
+49 generated files, 8,416 bytes total, **jar-derived asset bytes 0**
+(`provenance.log`); `gen_assets.py --check` green. No publishing in this
+slice: the first `.hmod` publication is the orchestrator/publisher's step.
+**Publishable: yes** (LGPL-3.0 code + regenerated assets), pending that route.
+
+**Carried unchanged:** `src/runtime.rs` is byte-identical to slice 1's
+`mixins/ars_nouveau/runtime.rs` (sha256 `8a0f6a1762a35cb2…47f`, packed ==
+tree per `verify-sdk-package.py`); all 18 carried tests pass on the new tree.
+Slice-1 constants untouched: crop 20, sphere 15, push 100t, Manhattan 5,
+link 20000, jar 10000 with `fill` 0 / <1000→1 / `source/1000+1` cap 11, cast
+25, jars Manhattan 10, harm 5.0, reach 8.
+
+**New glue (`src/lib.rs`, SDK Parts at `11cd443`):** gate-first surfaces
+(`gate.log`, all FOUND, no `blocked(symbol)` for the core loop):
+`Registrar::block_entity_type`/`block_entity_part` (three BE types),
+`BlockEntityPart::{block_entity_ticks,block_entity_tick}` + `BlockEntityTickReply`,
+crop scan via `LevelRef::block`+`block_property("age")`, jar enumeration via
+`LevelRef::block_entities` (replaces slice 1's hand registry),
+cross-BE `data`/`merge_data`, jar `fill` via `set_block_property`, targets via
+`entities_in` + `living.health/max_health`, cast via `EntityRef::hurt`
+(`minecraft:magic`), cadence via `level.game_time`, commands
+`register_commands`/`run_mod_command`. Deviations kept: sampled field (no
+crop-growth hook), direct hit (no projectile spawn).
+
+**Removed from the package surface:** `mixins/`, `content/`, `ars_nouveau.hnmod`,
+`rust-toolchain.toml`, `compatibility.json`, `tools/horizon.py`, `package.py/sh`,
+`assemble_content.py`, `tools/audit/`, `PLAN.md` (retired format; `FINDINGS.md`
+and this history stay).
+
+**Defect found and fixed in game (upstream-defect rule):** slice 1's recipes
+used the 1.21.1 `{"item": "…"}` ingredient dialect; at 26.3 the server rejects
+every ingredient (`recipes: invalid ingredient`, 26 lines in the first
+migration selftest log) and the recipes are dead data. The generator now emits
+the 26.3 string dialect (`"minecraft:glass"`), and phase F proves all three
+recipes craft with **zero** rejected ingredients in the load log.
+
+### Ladder (all through `build-slot.sh`; `BUILD_LOCAL` unset forwarded FIRST per step)
+
+| Step | Forwarded first | Result |
+|---|---|---|
+| `build` (package) | 1st attempt **failed**: remote had no signed SDK (GitHub 404) before `.horizon/` existed | scoped-local authorised for `build` after that logged failure; after the local SDK fetch synced, later forwarded builds **succeed** — final bytes built forwarded ×2, `cmp`-identical |
+| `test` | forwarded | **18 passed, 0 failed** (`sdk-test.log`) |
+| `lint` (clippy) | forwarded | first run 1 `borrow_deref_ref` error, fixed; rerun **0 warnings, exit 0** (`sdk-clippy.log`) |
+| `fmt` | forwarded `--check` showed diffs; forwarded `cargo fmt` does not sync source back, so the exact diff hunks were applied to the tree and re-verified forwarded | **FMT-CLEAN, exit 0** (`sdk-fmt.log`) |
+| `check` | forwarded `check` PASS (package verdict + sha) | — |
+| `check`/`fits` | forwarded `fits` **failed** (`no SDK release for a build starting 11cd443` / signature, logged exact step) | scoped-local `check`+`fits` with `HORIZON_SDK_BASE=…/sdk/11cd443/channel`: **`11cd443  made for`, exit 0** (`sdk-check-fits.log`) |
+| Package | build ×2 | **52,286 B, sha256 `26a7fe1537915d942dbd9f1a54793d136e2fe7aa7e93a6e35826b5f364d82bcf`, 58 entries**, delivered at port root `ars_nouveau.hmod`; `verify-sdk-package.py ars_nouveau` **1/1 PASS** |
+| Launcher game | `launcher-game.sh build ars_nouveau` | `Compiling ars_nouveau (1 of 1)`, `native-11cd443-522a18f27041`, exit 0 (`launcher-build.log`) |
+
+### In-game proof on the final bytes (`e2e-default.log` PASS + `EXIT:0`; `e2e-selftest.log` FAIL + `EXIT:1`)
+
+```
+control (CONTROL=1, unmodded game): without the package: no jar block, no ars_nouveau item
+A  Agronomic sourcelink at [260, 101, 6]: source=0/20000 mature=81 t=426
+   Source jar at [261, 101, 6]: source=4860/10000 fill=5        (3 whole 1,620 cycles, exact)
+B  link 20 blocks away: mature=0, jar=0, fill=0                 (inert control)
+C  Spell turret: casts=1 spent=25; jar 25 -> 0; golem 100.0 -> 95.0 hp (exactly -5.0, one cast on exactly 25)
+D  empty jar: casts=0 spent=0, pig untouched at 10.0 hp         (inert control)
+E  crop-fed loop turret: casts=11 spent=275, pig killed
+F  all 3 recipes craft in a real crafting table (result slot 200, grid empties,
+   distinctive ingredient consumed; 2 wrong-ingredient controls -> null);
+   no recipe ingredient rejected at load
+SELFTEST=1: FAIL: selftest: the jar holds 4860 source … EXIT:1
+```
+
+### Coverage (slice-1 families)
+
+| Family | Status |
+|---|---|
+| Agronomic sourcelink field sampling (sphere 15, 20/crop, 100t) | tested — e2e A (exact cycles), B (inert) |
+| Link → jar push (Manhattan 5, transfer cap) | tested — e2e A in game at distance 1; range/cap rules unit-tested (18) |
+| Source jar store 10,000 + `fill` 0..11 | tested — e2e A fill=5 exact + block state, C/D fill=0 |
+| Turret cast cost 25 drawn across jars (Manhattan 10) | tested — e2e C exact single cast; multi-jar draw unit-tested |
+| Harm 5.0 within reach 8 | tested — e2e C parsed 100.0 → 95.0; e2e E loop kill |
+| Recipes ×3 | tested — e2e F crafting table (all three; controls empty) |
+| Blocks/items place + give + readback | tested — e2e give/setblock readbacks in A–E |
+| Unknown id without package | tested — CONTROL leg |
+| Loot tables ×3 | carried (26.3 singular condition), **not proven this slice** |
+| Other sourcelinks, glyphs/spell book, rituals, Archwood, entities, logistics, jar hopper/comparator/waterlogging, item fill model | not ported (FINDINGS §4) |
+
+## Next slice
+
+**Slice 2 — the mycelial sourcelink** (FINDINGS §4, "the other four
+sourcelinks", mycelial first): gate the `living_entity_use_item_finish` hook
+(present by name in the `11cd443` vocab hooks) and the upstream food→source
+value table from the jar's data, then add the fourth sourcelink block/BE on
+the slice-1 pattern. In-game assertion: a player eats a known food (e.g.
+bread, parsed `ctl inventory` count drops by 1) within sphere 15 of the
+mycelial link, and the linked jar's parsed `source` rises by exactly the
+food's upstream value within one 100-tick push; a player eating 20 blocks
+away (outside the sphere) leaves the jar unchanged. If the finish hook or the
+value table is absent at the pin, stop at `blocked(<symbol>)` with the gate log.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-port

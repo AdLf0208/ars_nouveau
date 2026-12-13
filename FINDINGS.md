@@ -1,0 +1,143 @@
+# FINDINGS — Ars Nouveau 1.21.1-5.13.4 → the source loop that was ported
+
+Read for this slice: the pack jar (below), and the public repository
+`https://github.com/baileyholl/Ars-Nouveau` at commit
+`d2d1401cff26fbe7c9a40b063a21aafbdb911496` (`main`, 2026-11-08;
+`gradle.properties` says `mod_version=5.13.5`, one patch ahead of the pack's
+5.13.4 — the files this slice reads are unchanged between them as far as the
+behaviour below goes). The clone was read for behaviour only; the Rust is a
+rewrite. Nothing was decompiled.
+
+## 1. The jar, as an inventory
+
+`ports/_shared/licence-cache/ars_nouveau-1.21.1-5.13.4.jar` — 19,872,506 B,
+SHA-1 `50d712209c921e5af2d2983f424178c94277db0a`,
+SHA-256 `6bd42eae022c6b78fb907e24bede2601af32861e238dcce2573ede23c9aec86c`.
+10,289 entries; licence read in `LICENSE-NOTICE.md` (LGPL-3.0 code, **ARR
+assets** → rank 4, local-only).
+
+| Part | Count | Notes |
+|---|---:|---|
+| `assets/ars_nouveau/blockstates/` | 201 | blocks, incl. 5 sourcelinks, 3 turret forms, the jars, the ritual brazier, the relays, the ritual/imbuement/enchanting set |
+| `assets/ars_nouveau/models/item/` | 448 | most of them glyph items (`glyph_*`), plus the block items and the spell book/parchment family |
+| `assets/ars_nouveau/models/block/` | 430 | Blockbench models; the animated ones (sourcelinks, turret, jar) are drawn by GeckoLib renderers |
+| `assets/ars_nouveau/textures/block/` | 243 | includes `source_jar.png`, `mana_still.png`, `agronomic_sourcelink.png`, `basic_spell_turret.png` |
+| `data/ars_nouveau/recipe/` | 716 | shaped/shapeless plus the mod's own `ars_nouveau:enchanting_apparatus`, `imbuement`, `crush`, `scry` types |
+| `data/ars_nouveau/loot_table/blocks/` | 183 | one per block, with `copy_components` for the jar's fill |
+| `data/ars_nouveau/{glyph,ritual}/` | 0 | glyphs and rituals are **code registries**, not data |
+
+Families in the jar that are *not* in this slice: the spell/glyph system (448
+item models, a cast-method × effect × augment matrix), rituals (brazier,
+tablets, augments), the enchanting apparatus, imbuement, the Archwood
+tree/wood set, the entity set (starbuncle, wixie, drygmy, bookwyrm), the
+familiars, the item/fluid logistics (relays, repositories, storage lecterns),
+the scryers crystals, and the whole client UI (doc book, spell book screens).
+
+The mana system the jar names **Source**: a liquid the mod calls `source`
+(items `source_gem`, blocks of `source_gem`), stored by block entities, produced
+by five **sourcelinks** (agronomic, mycelial, volcanic, vitalic, alchemical) and
+spent by machines and spells.
+
+## 2. The slice, and why this one
+
+Class `content`, tier `deep` (the pack's own row). A `deep` mod cannot be ported
+whole by one agent, so the brief asks for **the smallest honest spell/ritual
+loop with its mana source**. The jar offers one such loop that closes in three
+blocks and needs no glyph system, no ritual tablet and no client screen:
+
+```
+9x9 field of grown wheat          ars_nouveau:agronomic_sourcelink      ars_nouveau:source_jar        ars_nouveau:basic_spell_turret
+   (81 crops)  ----------------->  samples the field, +20 a crop  --->  0..10,000 source,  ---->  pays 25 a cast, Harm takes 5
+                                    pushes into the jar (range 5)        fill state 0..11           (Projectile 10 + Harm 15)
+```
+
+- The **mana source** is a sourcelink (the agronomic one: crops are its fuel),
+  which is upstream's cheapest, most recognisable generator.
+- The **mana store** is the Source Jar, whose `fill` block state makes its level
+  visible without a menu or a screen — so a game run can *see* the mana.
+- The **spell** is the basic spell turret paying a real glyph cost out of the
+  jar: the smallest thing in the mod that spends source on a spell effect.
+- Rejected: the mycelial/volcanic/alchemical sourcelinks (food, smelting-burn
+  time and potion tables), the vitalic one (it needs mob age writes), rituals
+  (tablet + augments + a ritual registry), and any glyph/spell-book work (the
+  448-model matrix).
+
+## 3. Upstream behaviour read (files → what the Rust implements)
+
+| Upstream file | Behaviour taken |
+|---|---|
+| `api/source/AbstractSourceMachine.java:22,40-54,117-175` | the `source` saved key; a store clamped to `0..=max`; `transferSource` moves `min(transfer rate, source, room)` |
+| `api/util/SourceUtil.java:25-45,71-140` | jars within Manhattan **5** may give; a cast draws across jars within **10**, and nothing is taken unless the jars hold the cost together |
+| `common/block/tile/SourcelinkTile.java:52-70,86-96` | a 20,000 store that **never receives**; source moves to a nearby jar on `gameTime % 100 == 0`; `eventInRange` is a 15-block sphere |
+| `common/block/tile/AgronomicSourcelinkTile.java:31-49` | **20** source per crop growth event in range (+25 for a magic plant, +50/+100 for trees) |
+| `common/block/tile/SourceJarTile.java:44-77` | a 10,000 store; `fill` = 0 empty, 1 under 1,000, else `source / 1000 + 1`, capped at 11 |
+| `common/block/tile/BasicSpellTurretTile.java:56-116` | the cast costs `spell.getCost()`, draws it from jars within 10, casts when it can pay |
+| `common/spell/method/MethodProjectile.java:47` | Projectile costs **10** |
+| `common/spell/effect/EffectHarm.java:55-70` | Harm costs **15** and deals **5.0** damage (`addDamageConfig(builder, 5.0)`) |
+| `common/block/SourceJar.java:60-140` | the jar's `fill` `IntegerProperty 0..11`, waterloggable, `noOcclusion`, model rendered |
+| `common/block/AgronomicSourcelinkBlock.java:20-50` | `noOcclusion`, a thin 4-arm shape (this slice keeps a full-cube collision, see deviations) |
+
+A "Projectile → Harm" cast therefore costs **25 source** and deals **5 damage**,
+which is the slice's whole spell.
+
+## 4. Slice boundary
+
+**In:** the three blocks above, their block entities and server ticks, source
+storage/transfer across block entities, the field sampling, the jar's visible
+`fill` state, the turret's paid cast harming a mob, `/arsnouveau info|source`,
+one `.hmod` content half (three blocks, items, models, textures, loot, recipes,
+lang, pickaxe tag) and one `.hnmod` that embeds it.
+
+**Out (recorded, not silently dropped):**
+
+| Left out | Why |
+|---|---|
+| The other four sourcelinks | each needs a table this slice does not carry (burn time, food, potion, mob age) |
+| The glyph system, spell book, parchments, turret spell configuration | the 448-model glyph matrix; the turret casts one fixed spell here |
+| Rituals (brazier, tablet, augments) | a second registry, a second paid-resource path, and a GUI |
+| Archwood trees/wood set, the entity set, logistics relays, repositories | separate slices |
+| Jar item fill model (`ars_nouveau:source` conditional item property), GeckoLib animations and particle trails | client-only or renderer work; the jar item shows the empty model |
+| Waterlogging, comparator output, hopper interaction | the jar is a plain block here |
+| The `cursed` ring / familiar / charm systems | separate systems entirely |
+
+## 5. Deviations the Rust takes, and why
+
+| Deviation | Upstream | Here | Consequence |
+|---|---|---|---|
+| **The field is sampled, not evented** | `CropGrowEvent.Post` adds 20 per growth; `SourcelinkEventQueue` holds the link positions | the link counts grown crops in its 15-block sphere every 100-tick cycle and adds `count × 20` | a static field of N crops yields `N × 20` per cycle; upstream yields 20 per *actual* growth. Faster and steadier than upstream, deterministic, and testable. The hook that would fix it is in §6 |
+| **A direct hit, not a projectile** | spawns an `EntityProjectileSpell` that flies and can miss; mana is spent even on a miss | the turret damages the nearest living mob within 8 blocks with `native_set_mob_health`/`native_kill_mob`; no cast is paid when nothing is in reach | no travel, no knockback, no damage type or armour, no particles; a mob behind a wall can be hit |
+| **The turret has no facing** | `facing` + `TRIGGERED` states, cast in the facing direction | a sphere around the turret | placement direction does nothing |
+| **Jars are a registry, not a world scan** | `SourceManager` scans the level's source providers | a `Mutex<Vec<(dimension, position)>>` filled by each jar's own tick, pruned when a position stops being a jar | a jar that has never ticked (a chunk loaded and not yet ticked) is invisible for one tick |
+| **Recipes use vanilla ingredients** | `c:glass_blocks`, `ars_nouveau:archwood_slab`, `c:gems/source`, a gold `c:` tag | `minecraft:glass`, `minecraft:oak_slab`, `minecraft:amethyst_shard`, `minecraft:gold_ingot` | the three blocks are craftable without the mod's own material chain |
+| **Collision is a full cube** | the sourcelink and jar are thin, 4–14 px shapes | full-cube collision, `occludes: false` | you cannot walk through the gaps in a sourcelink |
+| **The jar item shows its empty model** | a conditional item property picks the fill model | one model | the item in the inventory does not show its charge |
+| **The magic-plant bonus is absent** | +25 for a `MAGIC_PLANTS` crop | every crop is 20 | the slice carries no magic plant |
+
+## 6. API gaps this slice found (issue-shaped)
+
+1. **No crop-growth event hook.** NeoForge's `CropGrowEvent.Post` is where
+   upstream's agronomic sourcelink earns its mana. The pin has `random_tick`
+   (before the block's own growth, and on `GameLevel` so a mod BE cannot be
+   written from it) and nothing after the growth. *Ask:* "a `crop_grow` /
+   `block_grew` hook after a plant grows, with the game handle, so a machine can
+   be credited for the growth it caused."
+2. **No way to spawn a mod's projectile.** The turret's spell is a projectile
+   entity with its own travel and hit logic; the pin has `native_summon` (mobs)
+   and `native_arrow`-style vanilla projectiles only, so the slice resolves the
+   cast directly. *Ask:* "a helper to spawn and launch an entity from a native
+   mod's block entity, or a `spell_projectile` shape."
+3. **Damage without a damage type.** `native_set_mob_health` writes health and
+   `native_kill_mob` kills; neither carries a damage source, so armour,
+   invulnerability frames, knockback and death messages are all skipped.
+   *Ask:* "`hurt_mob(dimension, id, amount, damage_type, source_pos)`."
+4. **Conditional item model properties** (the jar item's own fill model): the
+   pin documents them (`docs/native-mods.md`, "Conditional item model
+   properties") but a content mod's item cannot declare one without a code half;
+   out of scope here, recorded for the content half's next slice.
+
+## 7. What the game run proved (see `notes.md` for the transcript)
+
+The loop works end to end: 81 grown crops feed 1,620 source per 100-tick cycle
+into the jar beside the link, a link 20 blocks from the field feeds nothing, the
+turret pays exactly 25 per cast and Harm takes 5 health, a turret with no source
+casts nothing, and the crop-fed loop casts.
