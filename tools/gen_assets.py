@@ -85,6 +85,14 @@ def texture(kind: str, fill_rows: int = 0) -> bytes:
                     c = (96, 196, 178)  # potion bubbles
                 elif x in (0, 15) or y in (0, 15):
                     c = (30, 74, 72)
+            elif kind == "vitalic":
+                c = (168, 64, 72)  # lifeblood red
+                if x in (7, 8) or y in (7, 8):
+                    c = (196, 160, 60)  # gold cross
+                elif (x * 5 + y * 3) % 9 == 0:
+                    c = (214, 110, 96)  # heart flecks
+                elif x in (0, 15) or y in (0, 15):
+                    c = (108, 38, 46)
             elif kind == "potionjar":
                 # Glass with magenta potion rising `fill_rows` from the bottom,
                 # mirroring the source jar's steps (the potion jar carries the
@@ -127,6 +135,7 @@ put("assets/ars_nouveau/textures/block/agronomic_sourcelink.png", texture("link"
 put("assets/ars_nouveau/textures/block/mycelial_sourcelink.png", texture("mycelial"))
 put("assets/ars_nouveau/textures/block/volcanic_sourcelink.png", texture("volcanic"))
 put("assets/ars_nouveau/textures/block/alchemical_sourcelink.png", texture("alchemical"))
+put("assets/ars_nouveau/textures/block/vitalic_sourcelink.png", texture("vitalic"))
 put("assets/ars_nouveau/textures/block/basic_spell_turret.png", texture("turret"))
 # Jar fill steps 0..11: model suffixes as slice 1 named them; rows rise monotonically.
 JAR_MODELS = [
@@ -146,7 +155,7 @@ for suffix, rows in zip(JAR_MODELS, JAR_ROWS):
     )
 
 # --- block models --------------------------------------------------------------
-for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink"):
+for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink", "vitalic_sourcelink"):
     put(
         f"assets/ars_nouveau/models/block/{name}.json",
         dump({
@@ -194,6 +203,10 @@ put(
     "assets/ars_nouveau/blockstates/alchemical_sourcelink.json",
     dump({"variants": {"": {"model": "ars_nouveau:block/alchemical_sourcelink"}}}),
 )
+put(
+    "assets/ars_nouveau/blockstates/vitalic_sourcelink.json",
+    dump({"variants": {"": {"model": "ars_nouveau:block/vitalic_sourcelink"}}}),
+)
 # The potion jar carries SourceJar's fill property upstream
 # (PotionJar.createBlockStateDefinition); same 12-step declaration.
 put(
@@ -214,7 +227,7 @@ put(
         for step, model in enumerate(JAR_MODELS)
     }}),
 )
-for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink", "potion_jar", "source_jar"):
+for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink", "vitalic_sourcelink", "potion_jar", "source_jar"):
     put(
         f"assets/ars_nouveau/items/{name}.json",
         dump({"model": {"type": "minecraft:model", "model": f"ars_nouveau:item/{name}"}}),
@@ -229,6 +242,7 @@ put(
         "block.ars_nouveau.mycelial_sourcelink": "Mycelial Sourcelink",
         "block.ars_nouveau.volcanic_sourcelink": "Volcanic Sourcelink",
         "block.ars_nouveau.alchemical_sourcelink": "Alchemical Sourcelink",
+        "block.ars_nouveau.vitalic_sourcelink": "Vitalic Sourcelink",
         "block.ars_nouveau.potion_jar": "Potion Jar",
         "block.ars_nouveau.basic_spell_turret": "Basic Spell Turret",
         "itemGroup.ars_nouveau": "Ars Nouveau",
@@ -247,6 +261,7 @@ for name, occludes in (
     ("mycelial_sourcelink", False),
     ("volcanic_sourcelink", False),
     ("alchemical_sourcelink", False),
+    ("vitalic_sourcelink", False),
     ("potion_jar", False),
     ("basic_spell_turret", True),
     ("source_jar", False),
@@ -263,7 +278,7 @@ for name, occludes in (
     put(f"data/ars_nouveau/horizon/block/{name}.json", dump(decl))
 
 # --- data: loot (26.3 singular condition) ---------------------------------------
-for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink", "potion_jar", "source_jar"):
+for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink", "vitalic_sourcelink", "potion_jar", "source_jar"):
     put(
         f"data/ars_nouveau/loot_table/blocks/{name}.json",
         dump({
@@ -329,6 +344,18 @@ RECIPES = {
         "pattern": [" s ", "gig", " s "],
         "result": {"count": 1, "id": "ars_nouveau:alchemical_sourcelink"},
     },
+    # Upstream RecipeDatagen:377-384 " s "/"gig"/" s ", gold tag, source gem
+    # (amethyst stand-in), glistering melon slice centre.
+    "vitalic_sourcelink": {
+        "type": "minecraft:crafting_shaped", "category": "misc",
+        "key": {
+            "g": "minecraft:gold_ingot",
+            "i": "minecraft:glistering_melon_slice",
+            "s": "minecraft:amethyst_shard",
+        },
+        "pattern": [" s ", "gig", " s "],
+        "result": {"count": 1, "id": "ars_nouveau:vitalic_sourcelink"},
+    },
     # Upstream RecipeDatagen:196-198 shapeless source jar + abjuration
     # essence (amethyst stand-in; the essence is not carried here).
     "potion_jar": {
@@ -366,6 +393,7 @@ put(
         "ars_nouveau:mycelial_sourcelink",
         "ars_nouveau:volcanic_sourcelink",
         "ars_nouveau:alchemical_sourcelink",
+        "ars_nouveau:vitalic_sourcelink",
         "ars_nouveau:potion_jar",
         "ars_nouveau:source_jar",
         "ars_nouveau:basic_spell_turret",

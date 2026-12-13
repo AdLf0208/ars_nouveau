@@ -45,6 +45,20 @@ pub const POTION_JAR_CAPACITY: i32 = 10_000;
 pub const POTION_JAR_DRAIN: i32 = 100;
 /// `AlchemicalSourcelinkTile.tick`: the value before any effect is counted.
 pub const POTION_BASE_SOURCE: i32 = 75;
+/// `VitalicSourcelinkTile.tick`: the passive scan runs on `gameTime % 60 == 0`.
+pub const VITALIC_PERIOD: i64 = 60;
+/// `VitalicSourcelinkTile.tick`: source per baby aged in one pass.
+pub const VITALIC_BABY_SOURCE: i32 = 10;
+/// `VitalicSourcelinkTile.tick`: `setAge(min(0, age + 500))` per pass.
+pub const VITALIC_AGE_STEP: i32 = 500;
+/// `VitalicSourcelinkTile.babySpawnEvent`: the breeding event's mana.
+pub const VITALIC_BREEDING_SOURCE: i32 = 600;
+/// `VitalicSourcelinkTile.livingDeath`: the death event's mana.
+pub const VITALIC_DEATH_SOURCE: i32 = 200;
+/// The range both vitalic scans use: the passive cube inflates the block's
+/// AABB by 15 (`VitalicSourcelinkTile.tick:39`) and the event queue's
+/// `eventInRange` is a sphere of 15 (`SourcelinkTile:86-88`).
+pub const VITALIC_RANGE: i32 = 15;
 
 /// The vanilla crops the field counts, with the `age` they are grown at
 /// (`CropBlock`'s 0..7, `BeetrootBlock`'s 0..3, `SweetBerryBushBlock`'s 0..3,
@@ -365,6 +379,63 @@ pub fn potion_add(fill: i32, amount: i32) -> i32 {
 pub fn potion_remove(fill: i32, amount: i32) -> (i32, bool) {
     let remaining = fill.max(0).saturating_sub(amount.max(0)).max(0);
     (remaining, remaining == 0)
+}
+
+/// Whether the vitalic link takes its passive scan on this game tick
+/// (`gameTime % 60 == 0`).
+#[must_use]
+pub fn vitalic_intake_due(game_time: i64) -> bool {
+    game_time.rem_euclid(VITALIC_PERIOD) == 0
+}
+
+/// The age a baby is set to in one passive pass
+/// (`VitalicSourcelinkTile.tick:45`: `Math.min(0, entity.getAge() + 500)`),
+/// or `None` when the mob is not a baby (age at or past 0). The saturating
+/// add keeps a corrupt age near `i32::MIN` from wrapping.
+#[must_use]
+pub fn vitalic_age_step(age: i32) -> Option<i32> {
+    (age < 0).then(|| age.saturating_add(VITALIC_AGE_STEP).min(0))
+}
+
+/// Whether `kind` is in upstream's vitalic blacklists
+/// (`EntityTagProvider`: the four weald walkers, in both the growth and the
+/// death blacklist). None of the four is carried by this port, so the check
+/// is inert for every obtainable kind here; it is kept so the rule is
+/// upstream's, ready for the day a weald walker exists.
+#[must_use]
+pub fn vitalic_blacklisted(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ars_nouveau:blazing_weald_walker"
+            | "ars_nouveau:cascading_weald_walker"
+            | "ars_nouveau:flourishing_weald_walker"
+            | "ars_nouveau:vexing_weald_walker"
+    )
+}
+
+/// Whether an event at `source` reaches the link at `link`
+/// (`SourcelinkTile.eventInRange`: `BlockUtil.distanceFrom <= 15`, the
+/// Euclidean distance of the integer block positions).
+#[must_use]
+pub fn event_in_range(link: [i32; 3], source: [i32; 3]) -> bool {
+    let dist2: i64 = link
+        .iter()
+        .zip(source.iter())
+        .map(|(a, b)| {
+            let d = i64::from(*a) - i64::from(*b);
+            d * d
+        })
+        .sum();
+    let range = i64::from(VITALIC_RANGE);
+    dist2 <= range * range
+}
+
+/// The event-queue guard (`SourcelinkEventQueue.addManaEvent`:
+/// `sourcelinkTile.canAcceptSource()`, the no-argument form
+/// `source < maxSource`).
+#[must_use]
+pub fn vitalic_can_accept(current: i32) -> bool {
+    current < LINK_CAPACITY
 }
 
 /// The `age` at which `block` is grown, if it is a crop this slice counts.
@@ -959,5 +1030,80 @@ mod tests {
         assert_eq!(potion_remove(100, 100), (0, true));
         assert_eq!(potion_remove(250, 100), (150, false));
         assert_eq!(potion_remove(50, 100), (0, true), "never below zero");
+    }
+
+    #[test]
+    fn a_baby_ages_by_five_hundred_ticks_toward_adult() {
+        // VitalicSourcelinkTile.tick:38-46: setAge(min(0, age + 500)).
+        assert_eq!(vitalic_age_step(-24_000), Some(-23_500));
+        assert_eq!(
+            vitalic_age_step(-500),
+            Some(0),
+            "one pass grows this baby up"
+        );
+        assert_eq!(vitalic_age_step(-1), Some(0), "never past adult");
+        assert_eq!(vitalic_age_step(0), None, "an adult is not aged");
+        assert_eq!(
+            vitalic_age_step(6_000),
+            None,
+            "a breeding cooldown is not a baby"
+        );
+    }
+
+    #[test]
+    fn the_vitalic_link_scans_babies_every_sixty_ticks() {
+        assert_eq!(VITALIC_PERIOD, 60, "gameTime % 60 == 0");
+        assert!(vitalic_intake_due(0));
+        assert!(vitalic_intake_due(60));
+        assert!(vitalic_intake_due(600));
+        assert!(!vitalic_intake_due(59));
+        assert!(!vitalic_intake_due(61));
+    }
+
+    #[test]
+    fn vitalic_amounts_follow_upstream() {
+        // passive +10/baby (:46), breeding 600 (:57), death 200 (:66).
+        assert_eq!(VITALIC_BABY_SOURCE, 10);
+        assert_eq!(VITALIC_AGE_STEP, 500);
+        assert_eq!(VITALIC_BREEDING_SOURCE, 600);
+        assert_eq!(VITALIC_DEATH_SOURCE, 200);
+    }
+
+    #[test]
+    fn vitalic_events_reach_a_sphere_of_fifteen() {
+        // SourcelinkTile.eventInRange + BlockUtil.distanceFrom: Euclidean
+        // distance of the integer block positions, <= 15.
+        assert!(event_in_range([0, 0, 0], [0, 0, 0]));
+        assert!(event_in_range([0, 0, 0], [15, 0, 0]));
+        assert!(
+            event_in_range([0, 0, 0], [9, 12, 0]),
+            "81+144=225, exactly 15"
+        );
+        assert!(!event_in_range([0, 0, 0], [10, 12, 0]), "244 > 225");
+        assert!(!event_in_range([0, 0, 0], [16, 0, 0]));
+        assert!(event_in_range([268, 101, 10], [268, 101, 25]));
+    }
+
+    #[test]
+    fn only_the_weald_walkers_are_vitalic_blacklisted() {
+        for kind in [
+            "ars_nouveau:blazing_weald_walker",
+            "ars_nouveau:cascading_weald_walker",
+            "ars_nouveau:flourishing_weald_walker",
+            "ars_nouveau:vexing_weald_walker",
+        ] {
+            assert!(vitalic_blacklisted(kind), "{kind} is blacklisted");
+        }
+        assert!(!vitalic_blacklisted("minecraft:pig"));
+        assert!(!vitalic_blacklisted("minecraft:zombie"));
+        assert!(!vitalic_blacklisted("minecraft:player"));
+    }
+
+    #[test]
+    fn a_vitalic_event_needs_an_unfull_link() {
+        // SourcelinkEventQueue: canAcceptSource() == source < max.
+        assert!(vitalic_can_accept(0));
+        assert!(vitalic_can_accept(LINK_CAPACITY - 1));
+        assert!(!vitalic_can_accept(LINK_CAPACITY));
     }
 }

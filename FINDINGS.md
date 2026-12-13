@@ -219,6 +219,35 @@ persisted as the parsed effect list in BE NBT, not upstream's
 `PotionContents` codec under `potionData` (deviation recorded in the gate
 log P2); its `fill` block state follows the source jar's steps.
 
+## 11. Slice 5 findings: the vitalic sourcelink (2026-12-13)
+
+Read at the same upstream commit (`d2d1401cff26fbe7c9a40b063a21aafbdb911496`):
+
+| Upstream file | Behaviour taken |
+|---|---|
+| `common/block/tile/VitalicSourcelinkTile.java:36-53` | tick: super (100t push), then every 60t scan `AgeableMob` in `AABB(block).inflate(15)`; each baby not blacklisted with `age < 0` is aged `min(0, age+500)` and credits +10 (no capacity guard; Quark poisoned-potato branch inert without Quark) |
+| `common/block/tile/VitalicSourcelinkTile.java:55-59` | `BabyEntitySpawnEvent` -> 600 mana via the event queue at the parent's block position |
+| `common/block/tile/VitalicSourcelinkTile.java:61-68` | `LivingDeathEvent` -> 200 mana (skips client side, `IDispellable`, `ISummon`, death-blacklist) via the event queue at the dead mob's block position |
+| `api/source/SourcelinkEventQueue.java:28-48` + `common/block/tile/SourcelinkTile.java:86-88` + `api/util/BlockUtil.java:43-50` | first registered tile of the class with `eventInRange` (Euclidean block-position distance <= 15) and `canAcceptSource()` receives the amount, then break |
+| `common/datagen/EntityTagProvider.java:51-62` | both vitalic blacklists = the four weald walkers (not carried here, inert) |
+| `common/block/VitalicSourcelinkBlock.java:46-53` | noOcclusion block, BE = VitalicSourcelinkTile |
+| `common/datagen/RecipeDatagen.java:377-384` | shaped gold/source-gem/glistering melon slice (source gem uses the slice-1 amethyst stand-in) |
+
+Numbers that must not drift: passive period 60 ticks (after the 100-tick
+push in the same tick), passive box = block AABB inflated by 15 (a cube,
+unlike the sphere-15 event range), age step +500 capped at 0, +10 source
+per baby per pass, breeding 600, death 200. At the Horizon pin
+(`11cd443`) there is no typed mob-age read/write: the age is the saved
+`Age` key read/written through `EntityRef::nbt`/`merge_nbt` (the
+actuallyadditions feeder's `InLove` precedent), and `MobRef::set_baby`
+only jumps to the -24000/0 endpoints. Measured in game: a pig summoned
+at Age -500 beside the link reaches Age 0 in one pass and raises the jar
+by exactly 10; a death beside it raises the jar by exactly 200; a
+breeding beside it by exactly 600. All five sourcelinks now exist; the
+remaining blocked rows are the arcane pedestal intake
+(`blocked(ars_nouveau:arcane_pedestal)`), the volcanic bonus items, and
+the registered-potion expansion (`blocked(Host::potion_effects)`).
+
 ## Upstream defects fixed
 
 - **Volcanic progress double-count** (`VolcanicSourcelinkTile.java:34-35,62,84`):

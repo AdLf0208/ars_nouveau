@@ -49,6 +49,19 @@
 #     fill stays 0 and the linked jar stays 0.
 #  O  control: the same filled potion jar 2 blocks from the below-cell of a
 #     second alchemical link is never drained (fill stays 100, jar stays 0).
+#  P  vitalic passive: a baby pig (Age -500) beside the link is aged by
+#     exactly one +500 pass to Age >= 0 and credits exactly 10 source (one
+#     pass only: 220 ticks of natural ageing from -500 could not reach 0);
+#     as an adult it then credits nothing. A baby 20 blocks from a second
+#     link (outside its inflate-15 cube) credits nothing there.
+#  Q  vitalic death: killing that pig beside the link credits exactly 200
+#     (parsed jar delta 10 -> 210).
+#  R  vitalic breeding: with the jar full and the link at capacity-600, two
+#     wheat-fed cows breed; the link reads exactly capacity (600 landed,
+#     passive baby credits clamped at full), then the jar is set to 9,400
+#     and the next push lands exactly 600 (9,400 -> 10,000).
+#  S  vitalic far differential: killing the far baby 20 blocks from the
+#     second link credits nothing (sphere 15; second jar stays 0).
 # SELFTEST=1 flips A's assertion (jar must read 0) -> FAIL + EXIT:1.
 # CONTROL=1 (with CONTROL_GAME from launcher-game.sh env) first launches the
 # unmodded game: the jar id and the `/arsnouveau` command must be unknown there.
@@ -81,12 +94,16 @@ LINK=ars_nouveau:agronomic_sourcelink
 MYCELIAL=ars_nouveau:mycelial_sourcelink
 VOLCANIC=ars_nouveau:volcanic_sourcelink
 ALCHEMICAL=ars_nouveau:alchemical_sourcelink
+VITALIC=ars_nouveau:vitalic_sourcelink
 POTIONJAR=ars_nouveau:potion_jar
 JAR=ars_nouveau:source_jar
 TURRET=ars_nouveau:basic_spell_turret
 BREAD_VALUE=91
 COAL_VALUE=133
 POTION_VALUE=249
+VITALIC_BABY_VALUE=10
+VITALIC_DEATH_VALUE=200
+VITALIC_BREEDING_VALUE=600
 FLOOR=100
 Y=$((FLOOR + 1))
 SOURCE=0 MATURE=0 CASTS=0 SPENT=0 T=0 JAR_FILL=0 PROGRESS=0 FILL_AMOUNT= EFFECTS=
@@ -545,20 +562,56 @@ fill_with_strength_potion() { # fill_with_strength_potion JARX JARZ — one cust
     ctl command "clear @s minecraft:potion" >/dev/null
     ctl command "give @s minecraft:potion[potion_contents={custom_effects:[{id:\"minecraft:strength\",duration:1200,amplifier:0}]}] 1" >/dev/null
     ctl wait 5 >/dev/null
-    ctl select minecraft:potion >/dev/null
-    ctl interact "$1" "$Y" "$2" west --sneak >/dev/null
-    ctl wait 6 >/dev/null
+    # Verify the held stack really is the potion before interacting: in
+    # the full run the select can lag the accumulated inventory under
+    # load, and an interact with any other held item is a silent pass
+    # (measured red at slice 5; probe-vitalic-m.log shows the same
+    # sequence landing first try with a verified held potion).
+    for _ in 1 2 3 4 5; do
+        ctl select minecraft:potion >/dev/null
+        ctl wait 3 >/dev/null
+        HELD_ITEM=$(ctl inventory | jq -r '.held.item // empty')
+        [ "$HELD_ITEM" = "minecraft:potion" ] && break
+    done
+    echo "  held after select: ${HELD_ITEM:-none} (inventory counts: $(ctl inventory | jq -c '.counts'))" >&2
+    # The interact raycast can miss under machine load (measured red at
+    # slice 5: fill stayed 0 with the reply discarded, and again with a
+    # verified held potion but no aim). Aim at the face first, and retry
+    # only while the jar still reads empty, so a landed fill is never
+    # doubled; the caller's fill==100 assertion is unchanged.
+    for _ in 1 2 3 4 5; do
+        ctl look-at-block "$1" "$Y" "$2" west >/dev/null 2>&1 || true
+        ctl wait 2 >/dev/null
+        echo "  interact $1 $Y $2 west: $(ctl interact "$1" "$Y" "$2" west --sneak 2>&1)" >&2
+        ctl wait 6 >/dev/null
+        info "$1" "$Y" "$2"
+        [ "${FILL_AMOUNT:-0}" != 0 ] && break
+        ctl wait 6 >/dev/null
+    done
 }
 
 echo "== M: one strength potion bottle fills the jar 100; the link drains it and the jar rises exactly 249 =="
 ctl command "execute in minecraft:the_end run tp @s 266.5 $Y -7.5" >/dev/null
 ctl wait 6 >/dev/null
+# Stage the drain off while the fill is asserted: with the link full the
+# upstream guard refuses the drain, and with the jar full the %100 push
+# moves nothing, so the fill cannot be drained between the interact and
+# the read (measured red twice at slice 5: the reply said fill=1, the
+# next read already showed the drained 0). Both are then zeroed and the
+# real drain+push is asserted below, unchanged.
+set_source 269 $((Y + 1)) -8 10000
+set_source 268 $((Y + 1)) -8 20000
 fill_with_strength_potion 268 -8
-info 268 $Y -8
+# No second info read here: the helper's own read already proved the fill,
+# and the link drains the jar on the next %20 boundary, so a re-read races
+# the drain (measured red at slice 5: helper read 100, caller read the
+# drained 0). The assertion below uses the helper's captured read.
 [ "${FILL_AMOUNT:-x}" = 100 ] || fail "one potion bottle filled the jar to ${FILL_AMOUNT:-none}, expected exactly 100"
 [ "${EFFECTS:-x}" = 1 ] || fail "the jar stored ${EFFECTS:-none} effects, expected 1 (custom strength)"
 M_POTIONS=$(ctl inventory | jq -r '.counts["minecraft:potion"] // 0')
 [ "${M_POTIONS:-0}" -ge 1 ] || fail "the creative fill consumed the potion bottle (expected upstream creative branch: kept)"
+set_source 269 $((Y + 1)) -8 0
+set_source 268 $((Y + 1)) -8 0
 ctl wait 220 >/dev/null
 info 268 $((Y + 1)) -8
 [ "${SOURCE:-x}" = 0 ] || fail "the alchemical link still holds $SOURCE after the push cycles"
@@ -603,6 +656,191 @@ info 288 $Y 14
 [ "${FILL_AMOUNT:-x}" = 100 ] || fail "the far potion jar drained to ${FILL_AMOUNT:-none}, expected still 100 (outside Manhattan 1 of below)"
 echo "  out of reach: potion jar still fill_amount=100, link source=0, jar=0 (inert)"
 
+echo "== P/Q/R/S: the vitalic sourcelink ages babies, and is credited for breeding and death =="
+# Station P: link (276,101,-2), jar (277,101,-2). Station P2 (far): link
+# (254,101,-34), jar (255,101,-34) — its cube and sphere are disjoint
+# from station P's (a nearer far link at z=-18 shared an inflate-cube edge
+# with P's baby and took its +10; measured red at slice 5). The far baby
+# stands at (254,101,-14):
+# 20 blocks from P2 (outside its inflate-15 cube and its sphere) and
+# outside P's cube too, so neither link can credit it. The player stands
+# in each station's chunk while its legs run (slice-3 lesson).
+pig_age() { # pig_age X Z — parsed Age of the pig at that cell (empty if unreadable).
+    # Whole-entity SNBT, not the `Age` path argument: with a path the reply
+    # is a bare number with no `Age:` prefix to parse (the feeder precedent
+    # greps the whole compound the same way).
+    # \b matters: the compound carries ForcedAge: 0 early, and a bare
+    # 'Age:' grep matches inside it (probe-vitalic-age.log).
+    ctl command "data get entity @e[type=minecraft:pig,x=$1,y=$Y,z=$2,distance=..3,limit=1]" 2>&1 \
+        | grep -oE '\bAge: -?[0-9]+' | grep -oE -- '-?[0-9]+' | head -1 || true
+}
+echo "== P0: a baby 20 blocks from the far link credits nothing (out-of-box control) =="
+ctl command "execute in minecraft:the_end run setblock 254 $Y -34 $VITALIC" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 255 $Y -34 $JAR" >/dev/null
+ctl wait 8 >/dev/null
+case "$(block_state 254 "$Y" -34)" in "$VITALIC"*) ;; *) fail "the far vitalic link did not place: $(block_state 254 "$Y" -34)" ;; esac
+ctl command "execute in minecraft:the_end run tp @s 254.5 $Y -33.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "execute in minecraft:the_end run summon minecraft:pig 254.5 $Y -13.5 {Age:-500,NoAI:1b,Silent:1b,PersistenceRequired:1b,CustomName:'\"VitFar\"'}" >/dev/null
+ctl wait 6 >/dev/null
+FAR_AGE=$(pig_age 254 -14)
+echo "  far baby Age right after the summon: '${FAR_AGE:-none}'" >&2
+[ -n "$FAR_AGE" ] || fail "the far baby pig's Age could not be read back (data get entity)"
+awk -v a="$FAR_AGE" 'BEGIN { exit !(a < 0 && a >= -500) }' \
+    || fail "the far pig summoned at Age -500 reads Age=$FAR_AGE, expected a baby in [-500,0)"
+ctl wait 220 >/dev/null
+info 254 $Y -34
+[ "${SOURCE:-x}" = 0 ] || fail "the far vitalic link holds $SOURCE source from an out-of-box baby"
+jar_source 255 $Y -34
+[ "$SOURCE" = 0 ] || fail "the out-of-box baby raised the far jar to $SOURCE, expected 0"
+echo "  baby 20 blocks away: far link source=0, jar=0 (inert, outside the inflate-15 cube)"
+
+echo "== P: one baby beside the link is aged exactly one +500 pass and credits exactly 10 =="
+ctl command "execute in minecraft:the_end run setblock 276 $Y -2 $VITALIC" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 277 $Y -2 $JAR" >/dev/null
+ctl wait 8 >/dev/null
+case "$(block_state 276 "$Y" -2)" in "$VITALIC"*) ;; *) fail "the vitalic link did not place: $(block_state 276 "$Y" -2)" ;; esac
+ctl command "execute in minecraft:the_end run tp @s 276.5 $Y -1.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "execute in minecraft:the_end run summon minecraft:pig 274.5 $Y -2.5 {Age:-500,NoAI:1b,Silent:1b,PersistenceRequired:1b,CustomName:'\"VitBaby\"'}" >/dev/null
+ctl wait 6 >/dev/null
+BABY_AGE=$(pig_age 274 -2)
+echo "  baby Age right after the summon: '${BABY_AGE:-none}' (raw: $(ctl command "data get entity @e[type=minecraft:pig,x=274,y=$Y,z=-2,distance=..3,limit=1]" 2>&1 | head -c 300))" >&2
+[ -n "$BABY_AGE" ] || fail "the baby pig's Age could not be read back (data get entity)"
+# 0 is accepted here: a %60 pass may already have aged it between the
+# summon and this read (the far baby above, which no link can reach,
+# proves the summon itself lands at -500; reaching 0 within ~15 ticks
+# of the summon is itself proof the vitalic pass, not ageing, did it).
+awk -v a="$BABY_AGE" 'BEGIN { exit !(a <= 0 && a >= -500) }' \
+    || fail "the pig summoned at Age -500 reads Age=$BABY_AGE, expected a baby in [-500,0]"
+ctl wait 220 >/dev/null
+BABY_AGE=$(pig_age 274 -2)
+echo "  baby Age after the vitalic passes: '${BABY_AGE:-none}' (220 ticks of natural ageing from -500 reach only -280)" >&2
+[ -n "$BABY_AGE" ] || fail "the baby pig vanished before its Age could be read back"
+awk -v a="$BABY_AGE" 'BEGIN { exit !(a >= 0) }' \
+    || fail "one vitalic pass must age Age -500 to 0 (min(0, age+500)); it reads $BABY_AGE"
+jar_source 277 $Y -2
+[ "$SOURCE" = "$VITALIC_BABY_VALUE" ] \
+    || fail "one aged baby raised the jar to $SOURCE, expected exactly $VITALIC_BABY_VALUE (one +10 pass, then adult)"
+info 276 $Y -2
+[ "${SOURCE:-x}" = 0 ] || fail "the vitalic link still holds $SOURCE after the push cycles"
+echo "  1 baby aged -500 -> $BABY_AGE: jar 0 -> $VITALIC_BABY_VALUE (exactly one +10 pass)"
+ctl wait 220 >/dev/null
+jar_source 277 $Y -2
+[ "$SOURCE" = "$VITALIC_BABY_VALUE" ] \
+    || fail "the now-adult pig kept crediting: jar=$SOURCE, expected still exactly $VITALIC_BABY_VALUE"
+echo "  adult differential: jar still $SOURCE after another 220 ticks (adults credit nothing)"
+
+echo "== Q: killing the pig beside the link credits exactly 200 =="
+ctl command "execute in minecraft:the_end run kill @e[type=minecraft:pig,x=274,y=$Y,z=-2,distance=..3]" >/dev/null
+ctl wait 220 >/dev/null
+info 276 $Y -2
+[ "${SOURCE:-x}" = 0 ] || fail "the vitalic link holds $SOURCE after the death push"
+jar_source 277 $Y -2
+[ "$SOURCE" = $((VITALIC_BABY_VALUE + VITALIC_DEATH_VALUE)) ] \
+    || fail "the death beside the link raised the jar to $SOURCE, expected exactly $((VITALIC_BABY_VALUE + VITALIC_DEATH_VALUE)) (10 + 200)"
+echo "  1 death beside the link: jar $VITALIC_BABY_VALUE -> $SOURCE (exactly +$VITALIC_DEATH_VALUE)"
+
+echo "== R: breeding two cows beside the link credits exactly 600 =="
+# Deterministic staging: with the jar full, pushes move nothing, and with
+# the link at capacity-600 the breeding credit fills it exactly; the baby
+# the breeding makes is then aged by the passive scan but its +10 credits
+# clamp at the full link, so the 600 that later pushes is exact. The jar
+# is then set to 9,400 and the next push must land exactly 600.
+set_source 277 $Y -2 10000
+set_source 276 $Y -2 19400
+ctl command "execute in minecraft:the_end run tp @s 273.5 $Y -4.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "execute in minecraft:the_end run summon minecraft:cow 274.5 $Y -4.5 {Silent:1b,PersistenceRequired:1b,CustomName:'\"VitCowA\"'}" >/dev/null
+ctl command "execute in minecraft:the_end run summon minecraft:cow 275.5 $Y -4.5 {Silent:1b,PersistenceRequired:1b,CustomName:'\"VitCowB\"'}" >/dev/null
+ctl wait 10 >/dev/null
+# Both cows by their summon window (order-free: both are fed either way);
+# name matching would depend on ctl's custom-name field spelling.
+COW_IDS=$(ctl entities 64 minecraft:cow | jq -r '[.entities[] | select(.kind == "mob") | select(.pos[0] > 272 and .pos[0] < 278 and .pos[2] > -7 and .pos[2] < -2)] | .[].id')
+COW_A=$(head -1 <<<"$COW_IDS"); COW_B=$(tail -1 <<<"$COW_IDS")
+echo "  breeding cows: A='${COW_A:-none}' B='${COW_B:-none}'; entities say: $(ctl entities 64 minecraft:cow | head -c 400)" >&2
+[ -n "$COW_A" ] && [ -n "$COW_B" ] || fail "the breeding cows' ids could not be read from ctl entities"
+ctl command "give @s minecraft:wheat 4" >/dev/null
+ctl wait 5 >/dev/null
+# Held-item verification, as in the potion helper: a lagging select
+# interacts with whatever else is held and silently feeds nothing.
+for _ in 1 2 3 4 5; do
+    ctl select minecraft:wheat >/dev/null
+    ctl wait 3 >/dev/null
+    HELD_ITEM=$(ctl inventory | jq -r '.held.item // empty')
+    [ "$HELD_ITEM" = "minecraft:wheat" ] && break
+done
+echo "  held after select: ${HELD_ITEM:-none}" >&2
+[ "$HELD_ITEM" = "minecraft:wheat" ] || fail "the wheat select never held (held=${HELD_ITEM:-none})"
+# Feed each cow in the window, re-reading ids/positions every round,
+# standing the player beside the cow, and verifying InLove from its
+# saved data. A single interact-entity can miss once a cow wanders
+# (measured red at slice 5: cow B's click failed after cow A was fed).
+cow_love() { # cow_love X Z — parsed InLove of the cow nearest that exact point
+    ctl command "data get entity @e[type=minecraft:cow,x=$1,y=$Y,z=$2,distance=..1,limit=1]" 2>&1 \
+        | grep -oE '\bInLove: -?[0-9]+' | grep -oE -- '-?[0-9]+' | head -1 || true
+}
+# Feed every adult in the widened window each round (re-feeding a cow
+# already in love is harmless and resets its timer), then poll for the
+# breeding credit. Per-cow love checks by position selector can match
+# the OTHER cow when the two stand close (measured red at slice 5: cow
+# B was counted in love from cow A's compound and never fed), so the
+# rounds feed unconditionally and let the link's own reading judge.
+R_FED=""
+for _round in 1 2 3 4; do
+    mapfile -t COW_ROWS < <(ctl entities 64 minecraft:cow | jq -r '[.entities[] | select(.kind == "mob") | select(.baby == false) | select(.pos[0] > 265 and .pos[0] < 282 and .pos[2] > -12 and .pos[2] < 2)] | .[] | "\(.id) \(.pos[0]) \(.pos[2])"')
+    [ "${#COW_ROWS[@]}" -ge 2 ] || echo "  round $_round: only ${#COW_ROWS[@]} adult cows in the window" >&2
+    for row in "${COW_ROWS[@]}"; do
+        read -r CID CX CZ <<<"$row"
+        NEAR_X=$(awk -v x="$CX" 'BEGIN { printf "%s", x - 1.5 }')
+        ctl command "execute in minecraft:the_end run tp @s $NEAR_X $Y $CZ" >/dev/null
+        ctl wait 3 >/dev/null
+        ctl look-at-entity "$CID" >/dev/null 2>&1 || true
+        ctl interact-entity "$CID" >/dev/null 2>&1 || true
+        ctl wait 3 >/dev/null
+        LOVE=$(cow_love "$CX" "$CZ")
+        echo "  round $_round fed cow $CID at $CX,$CZ: InLove=${LOVE:-none}" >&2
+    done
+    for _poll in $(seq 1 12); do
+        info 276 $Y -2
+        if [ "${SOURCE:-x}" = 20000 ]; then R_FED=yes; break; fi
+        ctl wait 8 >/dev/null
+    done
+    [ -n "$R_FED" ] && break
+done
+info 276 $Y -2
+if [ "${SOURCE:-x}" != 20000 ]; then
+    [ -n "$R_FED" ] || fail "breeding never happened across four feed rounds (last link read source=${SOURCE:-none}); cows: $(ctl entities 64 minecraft:cow | head -c 400)"
+fi
+R_OK=""
+for _ in $(seq 1 60); do
+    info 276 $Y -2
+    if [ "${SOURCE:-x}" = 20000 ]; then R_OK=yes; break; fi
+    ctl wait 10 >/dev/null
+done
+[ -n "$R_OK" ] || fail "breeding never filled the vitalic link to capacity (last read source=${SOURCE:-none}, expected 19400+600); cows: $(ctl entities 64 minecraft:cow | head -c 400)"
+echo "  breeding landed: link source 19400 -> 20000 (exactly +$VITALIC_BREEDING_VALUE)"
+set_source 277 $Y -2 9400
+R_JAR_OK=""
+for _ in $(seq 1 40); do
+    jar_source 277 $Y -2
+    if [ "$SOURCE" = 10000 ]; then R_JAR_OK=yes; break; fi
+    ctl wait 10 >/dev/null
+done
+[ -n "$R_JAR_OK" ] || fail "the push never landed the breeding credit: jar reads $SOURCE, expected 10000 (9400 + 600)"
+echo "  breeding push: jar 9400 -> $SOURCE (exactly +$VITALIC_BREEDING_VALUE)"
+
+echo "== S: killing the far baby 20 blocks from the far link credits nothing (differential) =="
+ctl command "execute in minecraft:the_end run tp @s 254.5 $Y -33.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "execute in minecraft:the_end run kill @e[type=minecraft:pig,x=254,y=$Y,z=-14,distance=..3]" >/dev/null
+ctl wait 220 >/dev/null
+info 254 $Y -34
+[ "${SOURCE:-x}" = 0 ] || fail "the far vitalic link holds $SOURCE source from a death 20 blocks away"
+jar_source 255 $Y -34
+[ "$SOURCE" = 0 ] || fail "the far death raised the far jar to $SOURCE, expected 0 (sphere 15)"
+echo "  death 20 blocks away: far link source=0, jar=0 (inert, outside sphere 15)"
+
 echo "== F: every carried recipe crafts in a real crafting table =="
 rejected=""
 if [ -f "$HORIZON_HOME/logs/latest.log" ]; then
@@ -623,4 +861,4 @@ ctl wait 3
 [ -z "$rejected" ] || fail "the server rejected a carried recipe ingredient (see lines above)"
 echo "  no recipe ingredient was rejected at load"
 
-echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, the crop-fed loop's turret casts, eating bread credits no mycelial source while one dropped bread raises its jar by exactly 91 and a bread 20 blocks away is inert, one dropped coal raises a volcanic jar by exactly 133 while a coal 20 blocks away and a bread beside the link credit nothing, one strength potion bottle filling the potion jar below the alchemical link drains to raise its jar by exactly 249 while a refused water potion and an out-of-reach filled jar credit nothing, and all seven carried recipes craft in a real crafting table with no rejected ingredient"
+echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, the crop-fed loop's turret casts, eating bread credits no mycelial source while one dropped bread raises its jar by exactly 91 and a bread 20 blocks away is inert, one dropped coal raises a volcanic jar by exactly 133 while a coal 20 blocks away and a bread beside the link credit nothing, one strength potion bottle filling the potion jar below the alchemical link drains to raise its jar by exactly 249 while a refused water potion and an out-of-reach filled jar credit nothing, one baby pig aged by the vitalic link raises its jar by exactly 10 while a baby 20 blocks away and the same pig grown credit nothing, a death beside the vitalic link raises its jar by exactly 200 and a breeding beside it by exactly 600 while a death 20 blocks away credits nothing, and all eight carried recipes craft in a real crafting table with no rejected ingredient"

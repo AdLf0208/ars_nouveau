@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Craft all seven recipes the ars_nouveau package carries, in a real crafting table.
+"""Craft all eight recipes the ars_nouveau package carries, in a real crafting table.
 
 Called by `tools/e2e.sh` with the open game's control socket. The crafting
 table exposes the 3x3 grid as slots 100-108 (row-major) and the result as 200
@@ -198,6 +198,17 @@ def main() -> int:
         ],
         "ars_nouveau:alchemical_sourcelink", 1, "minecraft:brewing_stand",
     )
+    # vitalic_sourcelink: " s "/"gig"/" s " (amethyst, gold, glistering melon centre)
+    check(
+        "vitalic sourcelink: 2 amethyst, 2 gold and a glistering melon slice in the centre",
+        [(AMETHYST, 2), (GOLD, 2), ("minecraft:glistering_melon_slice", 1)],
+        [
+            (AMETHYST, every(GRID["tm"], GRID["bm"])),
+            (GOLD, every(GRID["ml"], GRID["mr"])),
+            ("minecraft:glistering_melon_slice", every(GRID["mm"])),
+        ],
+        "ars_nouveau:vitalic_sourcelink", 1, "minecraft:glistering_melon_slice",
+    )
     # potion_jar: shapeless source jar + amethyst (abjuration essence stand-in)
     check(
         "potion jar: a source jar and an amethyst shard, shapeless",
@@ -242,7 +253,7 @@ def main() -> int:
         for line in failures:
             print(f"  FAIL {line}", file=sys.stderr)
         return 1
-    print("  all seven carried recipes craft their declared id and count, the grid empties (bucket remainder aside),")
+    print("  all eight carried recipes craft their declared id and count, the grid empties (bucket remainder aside),")
     print("  each distinctive ingredient is consumed, and two wrong-ingredient controls craft nothing")
     return 0
 

@@ -1,4 +1,4 @@
-//! Ars Nouveau for Horizon — the source loop as one `impl Hooks` and seven
+//! Ars Nouveau for Horizon — the source loop as one `impl Hooks` and eight
 //! block-entity Parts.
 //!
 //! Migrated from the retired `.hnmod` bundle (pin `1d63e0a`) to the flat native `.hmod` at
@@ -15,7 +15,13 @@
 //! units from a potion jar within Manhattan 1 of the cell below it and
 //! credits 75 plus, per stored effect, `duration/50 + amplifier*250 + 150`
 //! (times `2.1^distinct` past one distinct effect), pushing on the same
-//! cycle; a potion bottle right-clicked on the jar fills it by 100. The
+//! cycle; a potion bottle right-clicked on the jar fills it by 100. Slice 5
+//! adds the vitalic sourcelink: every 60 ticks it ages each baby in its
+//! inflate-15 box by 500 ticks toward adult and credits 10 source a baby
+//! (the age written through the entity's saved `Age` key, there being no
+//! typed age setter at the pin), a breeding event credits the first
+//! in-range link 600 and a death 200 (the upstream event queue, sphere 15),
+//! and it pushes to a jar on the same 100-tick cycle. The
 //! pure rules are [`runtime`], unit-tested by
 //! `cargo test` alone; this file is only the game glue.
 //!
@@ -32,19 +38,22 @@ pub mod runtime;
 use std::sync::LazyLock;
 
 use mod_api::{
-    self, BlockClick, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent,
-    BlockEntityTickReply, BlockEntityTicksEvent, BlockPart, Command, CommandArgumentValue,
-    Compound, Flow, Hooks, Host, HostTransaction, Identifier, InteractionResult, ItemPlace,
-    ItemResource, ItemStack, LevelRef, LevelSide, RegisterCommandsEvent, Registrar,
-    RegistrationContext, RunModCommandEvent, ServerHost, Tag, Text, UseItemOnEvent,
+    self, BabyEntitySpawnEvent, BlockClick, BlockEntityEvent, BlockEntityPart,
+    BlockEntityTickEvent, BlockEntityTickReply, BlockEntityTicksEvent, BlockPart, Command,
+    CommandArgumentValue, Compound, Flow, Hooks, Host, HostTransaction, Identifier,
+    InteractionResult, ItemPlace, ItemResource, ItemStack, LevelRef, LevelSide, LivingDeathEvent,
+    RegisterCommandsEvent, Registrar, RegistrationContext, RunModCommandEvent, ServerHost, Tag,
+    Text, UseItemOnEvent,
 };
 use runtime::{
     CAST_COST, CAST_DAMAGE, JAR_CAPACITY, LINK_CAPACITY, LINK_RANGE, Mob, POTION_JAR_CAPACITY,
     POTION_JAR_DRAIN, PUSH_RANGE, PotionContents, PotionEffect, SOURCE_RANGE, Store,
-    alchemical_accepts, alchemical_intake_due, cast_target, crop_max_age, field_source, fill_state,
-    food_progress, food_source, fuel_progress, fuel_source, intake_due, is_magic_food,
-    is_mature_crop, offsets_within, potion_add, potion_can_accept, potion_jar_ready, potion_remove,
-    potion_source, push_due, push_target, saturation_modifier, take_across, transfer,
+    VITALIC_BABY_SOURCE, VITALIC_BREEDING_SOURCE, VITALIC_DEATH_SOURCE, VITALIC_RANGE,
+    alchemical_accepts, alchemical_intake_due, cast_target, crop_max_age, event_in_range,
+    field_source, fill_state, food_progress, food_source, fuel_progress, fuel_source, intake_due,
+    is_magic_food, is_mature_crop, offsets_within, potion_add, potion_can_accept, potion_jar_ready,
+    potion_remove, potion_source, push_due, push_target, saturation_modifier, take_across,
+    transfer, vitalic_age_step, vitalic_blacklisted, vitalic_can_accept, vitalic_intake_due,
     volcanic_intake_due, within_manhattan,
 };
 
@@ -56,6 +65,8 @@ const MYCELIAL: &str = "ars_nouveau:mycelial_sourcelink";
 const VOLCANIC: &str = "ars_nouveau:volcanic_sourcelink";
 /// The alchemical sourcelink (`BlockRegistry.ALCHEMICAL_BLOCK`).
 const ALCHEMICAL: &str = "ars_nouveau:alchemical_sourcelink";
+/// The vitalic sourcelink (`BlockRegistry.VITALIC_BLOCK`).
+const VITALIC: &str = "ars_nouveau:vitalic_sourcelink";
 /// The potion jar (`BlockRegistry.POTION_JAR`), the alchemical link's feeder.
 const POTION_JAR: &str = "ars_nouveau:potion_jar";
 /// The source jar (`BlockRegistry.SOURCE_JAR`).
@@ -68,6 +79,7 @@ const LINK_TYPE: &str = "agronomic_sourcelink";
 const MYCELIAL_TYPE: &str = "mycelial_sourcelink";
 const VOLCANIC_TYPE: &str = "volcanic_sourcelink";
 const ALCHEMICAL_TYPE: &str = "alchemical_sourcelink";
+const VITALIC_TYPE: &str = "vitalic_sourcelink";
 const POTION_JAR_TYPE: &str = "potion_jar";
 const JAR_TYPE: &str = "source_jar";
 const TURRET_TYPE: &str = "basic_spell_turret";
@@ -103,7 +115,7 @@ struct Mod;
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
-    /// Declare the seven block entity types and their Parts.
+    /// Declare the eight block entity types and their Parts.
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
         let link = r.block_entity_type(LINK_TYPE).blocks(&[LINK]).build();
         let _ = r.block_entity_part(&link, LinkPart);
@@ -122,6 +134,8 @@ impl Hooks for Mod {
             .blocks(&[ALCHEMICAL])
             .build();
         let _ = r.block_entity_part(&alchemical, AlchemicalPart);
+        let vitalic = r.block_entity_type(VITALIC_TYPE).blocks(&[VITALIC]).build();
+        let _ = r.block_entity_part(&vitalic, VitalicPart);
         let potion_jar = r
             .block_entity_type(POTION_JAR_TYPE)
             .blocks(&[POTION_JAR])
@@ -181,6 +195,32 @@ impl Hooks for Mod {
             _ => feedback(host, "usage: /arsnouveau info|source ..."),
         }
         Flow::Cancel
+    }
+
+    /// A baby was bred (`BabyEntitySpawnEvent`, upstream `babySpawnEvent`):
+    /// the first vitalic link within sphere 15 of the parent that can still
+    /// accept source is credited 600 (the upstream event queue). The baby
+    /// always spawns: this listener never cancels.
+    fn baby_entity_spawn(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut BabyEntitySpawnEvent<'_>,
+    ) -> Flow {
+        credit_vitalic_event(host, event.parent, VITALIC_BREEDING_SOURCE);
+        Flow::Continue
+    }
+
+    /// A living thing died (`LivingDeathEvent`, upstream `livingDeath`): the
+    /// first vitalic link within sphere 15 of the dead that can still accept
+    /// source is credited 200. Upstream's dispellable/summon/blacklist
+    /// filters are inert for the vanilla kinds this port's world holds
+    /// (the blacklist is checked anyway, for the day a weald walker exists).
+    /// The death always proceeds: never cancelled here.
+    fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
+        if !vitalic_blacklisted(event.kind) {
+            credit_vitalic_event(host, event.entity, VITALIC_DEATH_SOURCE);
+        }
+        Flow::Continue
     }
 }
 
@@ -276,6 +316,30 @@ impl BlockEntityPart for AlchemicalPart {
 
     fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         tick_alchemical(host, event);
+    }
+}
+
+/// The vitalic sourcelink: age the babies in its inflate-15 box every 60
+/// ticks (+500 ticks of age, +10 source a baby), push to a jar every 100
+/// (upstream `VitalicSourcelinkTile.tick` calling `SourcelinkTile.tick`
+/// first). Breeding and death credits arrive through the Hooks events.
+struct VitalicPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for VitalicPart {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for VitalicPart {
+    fn block_entity(&self, _: LevelSide, _: &mut BlockEntityEvent<'_>) -> Option<Compound> {
+        Some(Compound::new())
+    }
+
+    fn block_entity_ticks(&self, _: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        event.ticks = true;
+    }
+
+    fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        tick_vitalic(host, event);
     }
 }
 
@@ -478,6 +542,148 @@ fn tick_alchemical(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'
         write_int(&mut event.entity.nbt, KEY_SOURCE, link.source());
     } else {
         *event.reply = BlockEntityTickReply::Unchanged;
+    }
+}
+
+fn tick_vitalic(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+    let Some(level) = level_in_place(host) else {
+        *event.reply = BlockEntityTickReply::Unchanged;
+        return;
+    };
+    let pos = event.pos;
+    let game_time = level.game_time(&*host).unwrap_or(0);
+    let mut link = Store::new(LINK_CAPACITY);
+    link.insert(read_int(&event.entity.nbt, KEY_SOURCE));
+    // Upstream order: super.tick() pushes first, then the %60 scan runs.
+    if push_due(game_time) && link.source() > 0 {
+        push_to_jar(host, level, pos, &mut link);
+    }
+    if vitalic_intake_due(game_time) {
+        age_babies(host, level, pos, &mut link);
+    }
+    if read_int(&event.entity.nbt, KEY_SOURCE) != link.source() {
+        write_int(&mut event.entity.nbt, KEY_SOURCE, link.source());
+    } else {
+        *event.reply = BlockEntityTickReply::Unchanged;
+    }
+}
+
+/// One passive pass (`VitalicSourcelinkTile.tick:38-52`): every baby mob in
+/// the link block's AABB inflated by 15 is aged 500 ticks toward adult and
+/// credits 10 source, with no capacity guard (a full link still ages its
+/// babies; the store clamps the credit). The mob's age is the `Age` key of
+/// its saved compound: the pin has no typed age read/write
+/// (`blocked(MobRef::set_age)` in the gate log), and `MobRef::set_baby` only
+/// jumps to the -24000/0 endpoints, so the step is written through
+/// `EntityRef::merge_nbt` (the `/data merge entity` path the feeder port
+/// uses for `InLove` at this pin). A mob with no saved `Age` is not an
+/// ageable mob upstream (`AgeableMob` is the scanned class) and is skipped,
+/// as is a blacklisted kind.
+fn age_babies(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], link: &mut Store) {
+    let range = f64::from(VITALIC_RANGE);
+    let min = [
+        f64::from(pos[0]) - range,
+        f64::from(pos[1]) - range,
+        f64::from(pos[2]) - range,
+    ];
+    let max = [
+        f64::from(pos[0] + 1) + range,
+        f64::from(pos[1] + 1) + range,
+        f64::from(pos[2] + 1) + range,
+    ];
+    let Some(entities) = level.entities_in(&*host, min, max) else {
+        return;
+    };
+    for entity in entities {
+        let Some(living) = host.living(entity) else {
+            continue;
+        };
+        if living.baby(&*host) != Some(true) {
+            continue;
+        }
+        let kind = entity.kind(&*host).map(|key| key.id(&*host));
+        if kind.as_deref().is_some_and(vitalic_blacklisted) {
+            continue;
+        }
+        let Some(age) = entity_age(host, entity) else {
+            continue;
+        };
+        let Some(next) = vitalic_age_step(age) else {
+            continue;
+        };
+        let mut patch = Compound::new();
+        write_int(&mut patch, "Age", next);
+        if entity.merge_nbt(&mut *host, patch) {
+            link.insert(VITALIC_BABY_SOURCE);
+        }
+    }
+}
+
+/// The `Age` of an ageable mob from its saved compound, `None` for a mob
+/// that saves no `Age` (every non-ageable kind) or a non-int value.
+fn entity_age(host: &mut dyn ServerHost, entity: mod_api::EntityRef) -> Option<i32> {
+    let nbt = entity.nbt(&mut *host)?;
+    match tag_of(&nbt, "Age") {
+        Some(Tag::Int(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+/// Credits `amount` to the first vitalic link that can still accept source
+/// within sphere 15 of the entity `entity_id` (`SourcelinkEventQueue` +
+/// `SourcelinkTile.eventInRange`), in sorted position order (upstream walks
+/// a hash set; the first-match rule is the same). The entity's own level
+/// bounds the scan, and unresolved entities credit nothing.
+fn credit_vitalic_event(host: &mut dyn ServerHost, entity_id: u32, amount: i32) {
+    let Some(entity) = host.entity(entity_id) else {
+        return;
+    };
+    let (Some(level), Some(source_pos)) = (entity.level(&*host), entity.block_position(&*host))
+    else {
+        return;
+    };
+    let min = [
+        source_pos[0] - VITALIC_RANGE,
+        source_pos[1] - VITALIC_RANGE,
+        source_pos[2] - VITALIC_RANGE,
+    ];
+    let max = [
+        source_pos[0] + VITALIC_RANGE + 1,
+        source_pos[1] + VITALIC_RANGE + 1,
+        source_pos[2] + VITALIC_RANGE + 1,
+    ];
+    let Some(ats) = level.block_entities(&*host, min, max) else {
+        return;
+    };
+    let mut links: Vec<[i32; 3]> = ats
+        .into_iter()
+        .map(|at| at.pos)
+        .filter(|link_pos| {
+            event_in_range(*link_pos, source_pos)
+                && block_id(&*host, level, *link_pos).as_deref() == Some(VITALIC)
+        })
+        .collect();
+    links.sort_unstable();
+    links.dedup();
+    for link_pos in links {
+        let Some(data) = host
+            .block_entity(level, link_pos)
+            .and_then(|e| e.data(&*host))
+        else {
+            continue;
+        };
+        let current = read_int(&data, KEY_SOURCE).clamp(0, LINK_CAPACITY);
+        if !vitalic_can_accept(current) {
+            continue;
+        }
+        let mut link = Store::new(LINK_CAPACITY);
+        link.insert(current);
+        link.insert(amount);
+        let mut patch = Compound::new();
+        write_int(&mut patch, KEY_SOURCE, link.source());
+        if merge_data(host, level, link_pos, patch) {
+            return;
+        }
     }
 }
 
@@ -1070,6 +1276,10 @@ fn readout(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> String 
             "Alchemical sourcelink at {pos:?}: source={}/{LINK_CAPACITY} t={t}",
             source.clamp(0, LINK_CAPACITY),
         ),
+        VITALIC => format!(
+            "Vitalic sourcelink at {pos:?}: source={}/{LINK_CAPACITY} t={t}",
+            source.clamp(0, LINK_CAPACITY),
+        ),
         POTION_JAR => {
             let fill = read_int(&data, KEY_POTION_FILL).clamp(0, POTION_JAR_CAPACITY);
             let step = level
@@ -1111,6 +1321,7 @@ fn set_source(
         && block != MYCELIAL
         && block != VOLCANIC
         && block != ALCHEMICAL
+        && block != VITALIC
         && block != JAR
     {
         return None;
