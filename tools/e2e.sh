@@ -30,6 +30,16 @@
 #     consumed and the linked jar rises by exactly 91 (11*5 + (int)(30*0.6*2)).
 #  I  control: a bread dropped 20 blocks from a second mycelial link is not
 #     consumed; that jar stays 0 and the bread entity remains.
+#  J  volcanic intake: one dropped coal inside the link's inflate-1 box is
+#     consumed and the linked jar rises by exactly 133 (burn 1600 / 12);
+#     progress=1 (credited once - upstream double-counts, see gate P2a).
+#     The player stands in the station chunk: BEs 2+ chunks away do not tick
+#     headless (probe-measured in slice 3).
+#  K  control: a coal dropped 20 blocks from a second volcanic link is not
+#     consumed; that jar stays 0 and the coal entity remains.
+#  L  volcanic differential: a bread dropped beside the volcanic link credits
+#     NOTHING (jar stays exactly 133, progress stays 1, bread remains) -
+#     volcanic ignores food, unlike the mycelial link in H.
 # SELFTEST=1 flips A's assertion (jar must read 0) -> FAIL + EXIT:1.
 # CONTROL=1 (with CONTROL_GAME from launcher-game.sh env) first launches the
 # unmodded game: the jar id and the `/arsnouveau` command must be unknown there.
@@ -60,9 +70,11 @@ CAST_COST=25
 CAST_DAMAGE=5
 LINK=ars_nouveau:agronomic_sourcelink
 MYCELIAL=ars_nouveau:mycelial_sourcelink
+VOLCANIC=ars_nouveau:volcanic_sourcelink
 JAR=ars_nouveau:source_jar
 TURRET=ars_nouveau:basic_spell_turret
 BREAD_VALUE=91
+COAL_VALUE=133
 FLOOR=100
 Y=$((FLOOR + 1))
 SOURCE=0 MATURE=0 CASTS=0 SPENT=0 T=0 JAR_FILL=0 PROGRESS=0
@@ -419,6 +431,69 @@ I_ITEMS=$(item_entities_at 268 "$Y" -14)
 [ "${I_ITEMS:-0}" -ge 1 ] || fail "the far bread entity vanished (found ${I_ITEMS:-none})"
 echo "  20 blocks away: link progress=0, jar=0, bread entity remains (inert)"
 
+echo "== J/K/L: the volcanic sourcelink burns dropped fuel beside it, nothing else =="
+# Station J: link (268,101,-20), jar (269,101,-20). Station K: link (280,101,-34), jar (281,101,-34).
+ctl command "execute in minecraft:the_end run setblock 268 $Y -20 $VOLCANIC" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 269 $Y -20 $JAR" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 280 $Y -34 $VOLCANIC" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 281 $Y -34 $JAR" >/dev/null
+ctl wait 8 >/dev/null
+case "$(block_state 268 "$Y" -20)" in "$VOLCANIC"*) ;; *) fail "the volcanic link did not place: $(block_state 268 "$Y" -20)" ;; esac
+
+echo "== J: one dropped coal beside the link is worth exactly 133 source in the jar =="
+# The player must stand in the station's chunk: BEs 2+ chunks away do not
+# tick in this headless game (measured with the volcanic probe, slice 3).
+# The summons below pin Motion:[0,0,0] and DROP the item onto the floor
+# inside the box (no NoGravity): this game's item entities buoy upward
+# (~9 blocks over 200 ticks, probe-measured), which carried a floating coal
+# out of the box top before the first %20 intake pass, and random spawn
+# velocity drifts it sideways. A resting item stays in the box until taken.
+ctl command "execute in minecraft:the_end run tp @s 272.5 $Y -19.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "execute in minecraft:the_end run summon minecraft:item 268.5 102.5 -18.5 {Item:{id:\"minecraft:coal\",count:1},Motion:[0.0,0.0,0.0],PickupDelay:32767s}" >/dev/null
+ctl wait 6 >/dev/null
+J_ITEMS_BEFORE=$(item_entities_at 268 "$Y" -19)
+echo "  coal entities beside the link right after the drop: $J_ITEMS_BEFORE (0 can mean a %20 intake tick already took it)" >&2
+ctl wait 220 >/dev/null
+info 268 $Y -20
+[ "${SOURCE:-x}" = 0 ] || fail "the volcanic link still holds $SOURCE after the push cycles"
+[ "${PROGRESS:-x}" = 1 ] || fail "volcanic progress is ${PROGRESS:-none}, expected 1 for one coal (credited once, gate P2a)"
+jar_source 269 $Y -20
+[ "$SOURCE" = "$COAL_VALUE" ] \
+    || fail "one coal raised the jar to $SOURCE, expected exactly $COAL_VALUE (1600/12)"
+J_ITEMS_AFTER=$(item_entities_at 268 "$Y" -19)
+[ "${J_ITEMS_AFTER:-x}" = 0 ] || fail "the coal entity was not consumed ($J_ITEMS_AFTER left beside the link)"
+echo "  1 dropped coal: consumed, progress=1, jar 0 -> $SOURCE (exactly $COAL_VALUE)"
+
+echo "== L: a bread dropped beside the volcanic link credits nothing (differential vs H) =="
+ctl command "execute in minecraft:the_end run summon minecraft:item 268.5 102.5 -18.5 {Item:{id:\"minecraft:bread\",count:1},Motion:[0.0,0.0,0.0],PickupDelay:32767s}" >/dev/null
+ctl wait 220 >/dev/null
+info 268 $Y -20
+[ "${SOURCE:-x}" = 0 ] || fail "the volcanic link holds $SOURCE after the bread"
+[ "${PROGRESS:-x}" = 1 ] || fail "bread advanced volcanic progress to ${PROGRESS:-none}, expected still 1"
+jar_source 269 $Y -20
+[ "$SOURCE" = "$COAL_VALUE" ] \
+    || fail "bread beside the volcanic link moved its jar to $SOURCE, expected still exactly $COAL_VALUE"
+L_ITEMS=$(item_entities_at 268 "$Y" -19)
+[ "${L_ITEMS:-0}" -ge 1 ] || fail "the bread beside the volcanic link vanished (found ${L_ITEMS:-none})"
+echo "  bread beside the volcanic link: jar still $SOURCE, progress=1, bread entity remains (inert, upstream)"
+
+echo "== K: a coal dropped 20 blocks from a volcanic link is not consumed (control, inert) =="
+# Stand between the two chunks: the link's chunk (z=-34) must tick for this
+# control to mean anything, and the coal's chunk (z=-14) must stay listed.
+ctl command "execute in minecraft:the_end run tp @s 280.5 $Y -24.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "execute in minecraft:the_end run summon minecraft:item 280.5 102.5 -13.5 {Item:{id:\"minecraft:coal\",count:1},Motion:[0.0,0.0,0.0],PickupDelay:32767s}" >/dev/null
+ctl wait 220 >/dev/null
+info 280 $Y -34
+[ "${SOURCE:-x}" = 0 ] || fail "the far volcanic link holds $SOURCE source"
+[ "${PROGRESS:-x}" = 0 ] || fail "the far link's progress is $PROGRESS"
+jar_source 281 $Y -34
+[ "$SOURCE" = 0 ] || fail "the far jar holds $SOURCE source, so intake is not range-bound"
+K_ITEMS=$(item_entities_at 280 "$Y" -14)
+[ "${K_ITEMS:-0}" -ge 1 ] || fail "the far coal entity vanished (found ${K_ITEMS:-none})"
+echo "  20 blocks away: link progress=0, jar=0, coal entity remains (inert)"
+
 echo "== F: every carried recipe crafts in a real crafting table =="
 rejected=""
 if [ -f "$HORIZON_HOME/logs/latest.log" ]; then
@@ -439,4 +514,4 @@ ctl wait 3
 [ -z "$rejected" ] || fail "the server rejected a carried recipe ingredient (see lines above)"
 echo "  no recipe ingredient was rejected at load"
 
-echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, the crop-fed loop's turret casts, eating bread credits no mycelial source while one dropped bread raises its jar by exactly 91 and a bread 20 blocks away is inert, and all four carried recipes craft in a real crafting table with no rejected ingredient"
+echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, the crop-fed loop's turret casts, eating bread credits no mycelial source while one dropped bread raises its jar by exactly 91 and a bread 20 blocks away is inert, one dropped coal raises a volcanic jar by exactly 133 while a coal 20 blocks away and a bread beside the link credit nothing, and all five carried recipes craft in a real crafting table with no rejected ingredient"

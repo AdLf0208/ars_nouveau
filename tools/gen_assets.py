@@ -69,6 +69,14 @@ def texture(kind: str, fill_rows: int = 0) -> bytes:
                     c = (214, 196, 170)  # pale mycelium threads
                 elif x in (0, 15) or y in (0, 15):
                     c = (92, 70, 66)
+            elif kind == "volcanic":
+                c = (52, 44, 48)  # dark basalt
+                if (x * 5 + y * 3) % 13 == 0 or (x + y * 7) % 17 == 0:
+                    c = (232, 116, 32)  # lava cracks
+                elif (x * 3 + y * 11) % 7 == 0:
+                    c = (74, 62, 66)
+                elif x in (0, 15) or y in (0, 15):
+                    c = (34, 28, 32)
             elif kind == "turret":
                 c = (104, 76, 150)  # amethyst purple
                 if y < 3:
@@ -95,6 +103,7 @@ def texture(kind: str, fill_rows: int = 0) -> bytes:
 # --- textures -----------------------------------------------------------------
 put("assets/ars_nouveau/textures/block/agronomic_sourcelink.png", texture("link"))
 put("assets/ars_nouveau/textures/block/mycelial_sourcelink.png", texture("mycelial"))
+put("assets/ars_nouveau/textures/block/volcanic_sourcelink.png", texture("volcanic"))
 put("assets/ars_nouveau/textures/block/basic_spell_turret.png", texture("turret"))
 # Jar fill steps 0..11: model suffixes as slice 1 named them; rows rise monotonically.
 JAR_MODELS = [
@@ -114,7 +123,7 @@ for suffix, rows in zip(JAR_MODELS, JAR_ROWS):
     )
 
 # --- block models --------------------------------------------------------------
-for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink"):
+for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink"):
     put(
         f"assets/ars_nouveau/models/block/{name}.json",
         dump({
@@ -141,6 +150,10 @@ put(
     dump({"variants": {"": {"model": "ars_nouveau:block/mycelial_sourcelink"}}}),
 )
 put(
+    "assets/ars_nouveau/blockstates/volcanic_sourcelink.json",
+    dump({"variants": {"": {"model": "ars_nouveau:block/volcanic_sourcelink"}}}),
+)
+put(
     "assets/ars_nouveau/blockstates/basic_spell_turret.json",
     dump({"variants": {"": {"model": "ars_nouveau:block/basic_spell_turret"}}}),
 )
@@ -151,7 +164,7 @@ put(
         for step, model in enumerate(JAR_MODELS)
     }}),
 )
-for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "source_jar"):
+for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "source_jar"):
     put(
         f"assets/ars_nouveau/items/{name}.json",
         dump({"model": {"type": "minecraft:model", "model": f"ars_nouveau:item/{name}"}}),
@@ -164,6 +177,7 @@ put(
         "block.ars_nouveau.source_jar": "Source Jar",
         "block.ars_nouveau.agronomic_sourcelink": "Agronomic Sourcelink",
         "block.ars_nouveau.mycelial_sourcelink": "Mycelial Sourcelink",
+        "block.ars_nouveau.volcanic_sourcelink": "Volcanic Sourcelink",
         "block.ars_nouveau.basic_spell_turret": "Basic Spell Turret",
         "itemGroup.ars_nouveau": "Ars Nouveau",
     }),
@@ -179,6 +193,7 @@ STONE_PROPS = {
 for name, occludes in (
     ("agronomic_sourcelink", False),
     ("mycelial_sourcelink", False),
+    ("volcanic_sourcelink", False),
     ("basic_spell_turret", True),
     ("source_jar", False),
 ):
@@ -194,7 +209,7 @@ for name, occludes in (
     put(f"data/ars_nouveau/horizon/block/{name}.json", dump(decl))
 
 # --- data: loot (26.3 singular condition) ---------------------------------------
-for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "source_jar"):
+for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "source_jar"):
     put(
         f"data/ars_nouveau/loot_table/blocks/{name}.json",
         dump({
@@ -236,6 +251,18 @@ RECIPES = {
         "pattern": [" s ", "gig", " s "],
         "result": {"count": 1, "id": "ars_nouveau:mycelial_sourcelink"},
     },
+    # Upstream RecipeDatagen:151-156 " s "/"gig"/" s ", gold tag, source gem
+    # (amethyst stand-in, slice-1 deviation), lava bucket centre.
+    "volcanic_sourcelink": {
+        "type": "minecraft:crafting_shaped", "category": "misc",
+        "key": {
+            "g": "minecraft:gold_ingot",
+            "i": "minecraft:lava_bucket",
+            "s": "minecraft:amethyst_shard",
+        },
+        "pattern": [" s ", "gig", " s "],
+        "result": {"count": 1, "id": "ars_nouveau:volcanic_sourcelink"},
+    },
     "basic_spell_turret": {
         "type": "minecraft:crafting_shaped", "category": "misc",
         "key": {
@@ -264,6 +291,7 @@ put(
     dump({"values": [
         "ars_nouveau:agronomic_sourcelink",
         "ars_nouveau:mycelial_sourcelink",
+        "ars_nouveau:volcanic_sourcelink",
         "ars_nouveau:source_jar",
         "ars_nouveau:basic_spell_turret",
     ]}),

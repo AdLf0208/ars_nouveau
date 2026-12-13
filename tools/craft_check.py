@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Craft all four recipes the ars_nouveau package carries, in a real crafting table.
+"""Craft all five recipes the ars_nouveau package carries, in a real crafting table.
 
 Called by `tools/e2e.sh` with the open game's control socket. The crafting
 table exposes the 3x3 grid as slots 100-108 (row-major) and the result as 200
@@ -98,7 +98,7 @@ def main() -> int:
 
     failures = []
 
-    def check(label, ingredients, placements, want_item, want_count, consumed_item):
+    def check(label, ingredients, placements, want_item, want_count, consumed_item, remainder=None):
         setup(ingredients)
         for item, targets in placements:
             place(item, targets)
@@ -111,7 +111,18 @@ def main() -> int:
         wait(4)
         if count(want_item) < want_count:
             failures.append(f"{label}: crafted stack reached inventory as {count(want_item)}")
-        if not grid_is_empty():
+        if remainder is not None:
+            # A crafting remainder (lava bucket -> bucket) legitimately stays
+            # in its grid slot; any OTHER leftover is still a failure.
+            centre = [s for s in slots() if s["slot"] == GRID["mm"]]
+            held = centre[0].get("item") if centre else None
+            print(f"  {label}: centre slot after craft holds {held!r} (remainder {remainder!r} allowed)")
+            if held not in (None, remainder):
+                failures.append(f"{label}: centre slot holds {held!r} after the craft, expected empty or {remainder!r}")
+            leftovers = [s for s in slots() if 100 <= s["slot"] <= 108 and s.get("item") and s["slot"] != GRID["mm"]]
+            if leftovers:
+                failures.append(f"{label}: grid still holds ingredients after the craft: {leftovers}")
+        elif not grid_is_empty():
             failures.append(f"{label}: grid still holds ingredients after the craft")
         if count(consumed_item) != 0:
             failures.append(f"{label}: {consumed_item} was not consumed ({count(consumed_item)} left)")
@@ -163,6 +174,19 @@ def main() -> int:
         ],
         "ars_nouveau:mycelial_sourcelink", 1, "minecraft:mushroom_stew",
     )
+    # volcanic_sourcelink: " s " / "gig" / " s " (amethyst, gold, lava bucket
+    # centre; the empty bucket is the crafting remainder and may stay in mm)
+    check(
+        "volcanic sourcelink: 2 amethyst, 2 gold and a lava bucket in the centre",
+        [(AMETHYST, 2), (GOLD, 2), ("minecraft:lava_bucket", 1)],
+        [
+            (AMETHYST, every(GRID["tm"], GRID["bm"])),
+            (GOLD, every(GRID["ml"], GRID["mr"])),
+            ("minecraft:lava_bucket", every(GRID["mm"])),
+        ],
+        "ars_nouveau:volcanic_sourcelink", 1, "minecraft:lava_bucket",
+        remainder="minecraft:bucket",
+    )
     # source_jar: yyy / x x / yyy (oak slab frame, glass sides)
     check(
         "source jar: 6 oak slabs around 2 glass",
@@ -197,7 +221,7 @@ def main() -> int:
         for line in failures:
             print(f"  FAIL {line}", file=sys.stderr)
         return 1
-    print("  all four carried recipes craft their declared id and count, the grid empties,")
+    print("  all five carried recipes craft their declared id and count, the grid empties (bucket remainder aside),")
     print("  each distinctive ingredient is consumed, and two wrong-ingredient controls craft nothing")
     return 0
 

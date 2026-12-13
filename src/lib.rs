@@ -1,4 +1,4 @@
-//! Ars Nouveau for Horizon — the source loop as one `impl Hooks` and four
+//! Ars Nouveau for Horizon — the source loop as one `impl Hooks` and five
 //! block-entity Parts.
 //!
 //! Migrated from the retired `.hnmod` bundle (pin `1d63e0a`) to the flat native `.hmod` at
@@ -8,7 +8,9 @@
 //! from jars within Manhattan 10, and Harm takes 5.0 health from the nearest mob within
 //! reach 8. Slice 2 adds the mycelial sourcelink: every 40 ticks it consumes one item
 //! from each food item entity in its inflate-1 box (bread = 91 source), then pushes to a
-//! jar on the same 100-tick cycle. The pure rules are [`runtime`], unit-tested by
+//! jar on the same 100-tick cycle. Slice 3 adds the volcanic sourcelink: every 20 ticks
+//! it consumes one fuel item entity in the same box, worth its smelting burn time over
+//! 12 (coal = 133 source), and pushes on the same cycle. The pure rules are [`runtime`], unit-tested by
 //! `cargo test` alone; this file is only the game glue.
 //!
 //! Gate at `11cd443` (see `notes.md`, migration section): BE Parts
@@ -32,14 +34,17 @@ use mod_api::{
 use runtime::{
     CAST_COST, CAST_DAMAGE, JAR_CAPACITY, LINK_CAPACITY, LINK_RANGE, Mob, PUSH_RANGE, SOURCE_RANGE,
     Store, cast_target, crop_max_age, field_source, fill_state, food_progress, food_source,
-    intake_due, is_magic_food, is_mature_crop, offsets_within, push_due, push_target,
-    saturation_modifier, take_across, transfer, within_manhattan,
+    fuel_progress, fuel_source, intake_due, is_magic_food, is_mature_crop, offsets_within,
+    push_due, push_target, saturation_modifier, take_across, transfer, volcanic_intake_due,
+    within_manhattan,
 };
 
 /// The agronomic sourcelink (`BlockRegistry.AGRONOMIC_SOURCELINK`).
 const LINK: &str = "ars_nouveau:agronomic_sourcelink";
 /// The mycelial sourcelink (`BlockRegistry.MYCELIAL_BLOCK`).
 const MYCELIAL: &str = "ars_nouveau:mycelial_sourcelink";
+/// The volcanic sourcelink (`BlockRegistry.VOLCANIC_BLOCK`).
+const VOLCANIC: &str = "ars_nouveau:volcanic_sourcelink";
 /// The source jar (`BlockRegistry.SOURCE_JAR`).
 const JAR: &str = "ars_nouveau:source_jar";
 /// The basic spell turret (`BlockRegistry.BASIC_SPELL_TURRET`).
@@ -48,6 +53,7 @@ const TURRET: &str = "ars_nouveau:basic_spell_turret";
 /// Block entity type names (this mod's namespace, one per block).
 const LINK_TYPE: &str = "agronomic_sourcelink";
 const MYCELIAL_TYPE: &str = "mycelial_sourcelink";
+const VOLCANIC_TYPE: &str = "volcanic_sourcelink";
 const JAR_TYPE: &str = "source_jar";
 const TURRET_TYPE: &str = "basic_spell_turret";
 
@@ -74,7 +80,7 @@ struct Mod;
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
-    /// Declare the three block entity types and their Parts.
+    /// Declare the five block entity types and their Parts.
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
         let link = r.block_entity_type(LINK_TYPE).blocks(&[LINK]).build();
         let _ = r.block_entity_part(&link, LinkPart);
@@ -83,6 +89,11 @@ impl Hooks for Mod {
             .blocks(&[MYCELIAL])
             .build();
         let _ = r.block_entity_part(&mycelial, MycelialPart);
+        let volcanic = r
+            .block_entity_type(VOLCANIC_TYPE)
+            .blocks(&[VOLCANIC])
+            .build();
+        let _ = r.block_entity_part(&volcanic, VolcanicPart);
         let jar = r.block_entity_type(JAR_TYPE).blocks(&[JAR]).build();
         let _ = r.block_entity_part(&jar, JarPart);
         let turret = r.block_entity_type(TURRET_TYPE).blocks(&[TURRET]).build();
@@ -141,7 +152,7 @@ impl Hooks for Mod {
 }
 
 // ---------------------------------------------------------------------------
-// The three machines: block entity Parts
+// The machines: block entity Parts
 // ---------------------------------------------------------------------------
 
 /// The agronomic sourcelink: sample the field and push every 100 ticks.
@@ -185,6 +196,30 @@ impl BlockEntityPart for MycelialPart {
 
     fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         tick_mycelial(host, event);
+    }
+}
+
+/// The volcanic sourcelink: burn one fuel item entity in its inflate-1 box
+/// every 20 ticks (worth `burn_time / 12`), push to a jar every 100
+/// (upstream `VolcanicSourcelinkTile.tick` calling `SourcelinkTile.tick`
+/// first).
+struct VolcanicPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for VolcanicPart {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for VolcanicPart {
+    fn block_entity(&self, _: LevelSide, _: &mut BlockEntityEvent<'_>) -> Option<Compound> {
+        Some(Compound::new())
+    }
+
+    fn block_entity_ticks(&self, _: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        event.ticks = true;
+    }
+
+    fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        tick_volcanic(host, event);
     }
 }
 
@@ -303,6 +338,96 @@ fn tick_mycelial(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>
     if !changed {
         *event.reply = BlockEntityTickReply::Unchanged;
     }
+}
+
+fn tick_volcanic(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+    let Some(level) = level_in_place(host) else {
+        *event.reply = BlockEntityTickReply::Unchanged;
+        return;
+    };
+    let pos = event.pos;
+    let game_time = level.game_time(&*host).unwrap_or(0);
+    let mut link = Store::new(LINK_CAPACITY);
+    link.insert(read_int(&event.entity.nbt, KEY_SOURCE));
+    let mut progress = read_int(&event.entity.nbt, KEY_PROGRESS);
+    // Upstream order: super.tick() pushes first, then the %20 intake runs.
+    if push_due(game_time) && link.source() > 0 {
+        push_to_jar(host, level, pos, &mut link);
+    }
+    if volcanic_intake_due(game_time) && link.room() > 0 {
+        progress = burn_fuel(host, level, pos, &mut link, progress);
+    }
+    let mut changed = false;
+    if read_int(&event.entity.nbt, KEY_SOURCE) != link.source() {
+        write_int(&mut event.entity.nbt, KEY_SOURCE, link.source());
+        changed = true;
+    }
+    if read_int(&event.entity.nbt, KEY_PROGRESS) != progress {
+        write_int(&mut event.entity.nbt, KEY_PROGRESS, progress);
+        changed = true;
+    }
+    if !changed {
+        *event.reply = BlockEntityTickReply::Unchanged;
+    }
+}
+
+/// One intake pass (`VolcanicSourcelinkTile.tick`): the first fuel item
+/// entity in the link block's AABB inflated by 1 loses one item and credits
+/// its `burn_time / 12` (coal 1600 -> 133), then the pass returns - upstream
+/// consumes at most one dropped item per pass. A candidate whose whole value
+/// would not fit is skipped while the link holds source (canConsumeEntireItem).
+/// The crafting remainder (a lava bucket's bucket) is not returned: same
+/// recorded gap as the mycelial link; coal has no remainder. Answers the new
+/// progress (+1 per fuel burned, credited once - see runtime::fuel_progress).
+fn burn_fuel(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    link: &mut Store,
+    mut progress: i32,
+) -> i32 {
+    let min = [
+        f64::from(pos[0] - 1),
+        f64::from(pos[1] - 1),
+        f64::from(pos[2] - 1),
+    ];
+    let max = [
+        f64::from(pos[0] + 2),
+        f64::from(pos[1] + 2),
+        f64::from(pos[2] + 2),
+    ];
+    let Some(entities) = level.entities_in(&*host, min, max) else {
+        return progress;
+    };
+    for entity in entities {
+        if link.room() <= 0 {
+            break;
+        }
+        let Some(item) = host.item_entity(entity) else {
+            continue;
+        };
+        let Some(stack) = item.stack(&*host) else {
+            continue;
+        };
+        let burn_time = host.item_burn_time(stack.item()).unwrap_or(0);
+        let value = fuel_source(burn_time);
+        if value <= 0 {
+            continue;
+        }
+        if link.source() > 0 && link.source().saturating_add(value) > LINK_CAPACITY {
+            continue;
+        }
+        let consumed = match stack.shrink(1) {
+            Some(smaller) => item.set_stack(host, smaller).unwrap_or(false),
+            None => entity.discard(&mut *host),
+        };
+        if consumed {
+            link.insert(value);
+            progress = progress.saturating_add(fuel_progress());
+            return progress;
+        }
+    }
+    progress
 }
 
 /// One intake pass (`MycelialSourcelinkTile.tick`): every food item entity in
@@ -591,6 +716,11 @@ fn readout(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> String 
             source.clamp(0, LINK_CAPACITY),
             read_int(&data, KEY_PROGRESS),
         ),
+        VOLCANIC => format!(
+            "Volcanic sourcelink at {pos:?}: source={}/{LINK_CAPACITY} progress={} t={t}",
+            source.clamp(0, LINK_CAPACITY),
+            read_int(&data, KEY_PROGRESS),
+        ),
         TURRET => format!(
             "Spell turret at {pos:?}: casts={} spent={} t={t}",
             read_int(&data, KEY_CASTS),
@@ -607,7 +737,7 @@ fn set_source(
     amount: i32,
 ) -> Option<String> {
     let block = block_id(&*host, level, pos)?;
-    if block != LINK && block != MYCELIAL && block != JAR {
+    if block != LINK && block != MYCELIAL && block != VOLCANIC && block != JAR {
         return None;
     }
     host.block_entity(level, pos)?;

@@ -162,3 +162,41 @@ pin the food component carries the saturation *amount* (6.0 for bread), so
 the glue converts amount / (2 * nutrition) before the formula; measured in
 game (415 before the conversion, exactly 91 after). Pedestal intake and the
 random action (mushrooms, dirt conversion) are recorded gaps in `notes.md`.
+
+## 9. Slice 3 findings: the volcanic sourcelink (2026-12-13)
+
+Read at the same upstream commit (`d2d1401cff26fbe7c9a40b063a21aafbdb911496`):
+
+| Upstream file | Behaviour taken |
+|---|---|
+| `common/block/tile/VolcanicSourcelinkTile.java:27-59` | tick: super (100t push), then every 20t if it can accept source, scan item entities in AABB(block).inflate(1.0); consume the FIRST positively-valued one that fits whole, then RETURN (at most one dropped item per pass, unlike the mycelial link); pedestals afterwards |
+| `common/block/tile/VolcanicSourcelinkTile.java:66-87` | value: `burnTime = stack.getBurnTime(SMELTING)`; `source = burnTime / 12`, progress +1 if burnTime > 0; blazing log item +100/+5 progress; `c:logs/archwood` +50/+3; fire essence sets source = 2000 |
+| `common/block/tile/VolcanicSourcelinkTile.java:61-64` | `canConsumeEntireItem`: skipped while the link holds source unless source + value <= max source |
+| `common/block/tile/VolcanicSourcelinkTile.java:37-41` | crafting remainder of the consumed stack respawned as a new item entity |
+| `common/block/tile/VolcanicSourcelinkTile.java:89-112` | random action: progress >= 150 turns stone nearby into magma, >= 200 turns magma into lava (driven by `SourcelinkBlock.randomTick`) |
+| `common/block/VolcanicSourcelinkBlock.java:46-53` | noOcclusion block, lightLevel 15, BE = VolcanicSourcelinkTile |
+| `common/datagen/RecipeDatagen.java:151-156` | shaped gold/source-gem/lava bucket (source gem uses slice 1's amethyst stand-in; lava bucket reality: crafting leaves the empty bucket in the grid) |
+
+Numbers that must not drift: intake period 20 ticks (after the 100-tick push
+in the same tick), intake box = block AABB inflated by 1, value = smelting
+burn time / 12 (coal 1600 -> 133, oak log 300 -> 25, stick 100 -> 8), one
+item per pass. At the Horizon pin (`11cd443`) the burn time is read through
+`Host::item_burn_time` (the `minecraft:cooking_fuel` component's
+`burn_time`, context-int-provider resolved: coal's provider divides 1600 by
+the normal-burn reducer) — measured in game: coal reads exactly 1600, bread
+none, so one coal raises the jar by exactly 133. The blazing/archwood/fire
+bonus items are not carried by this port, so those branches are inert
+(`blocked(ars_nouveau:blazing_log)` et al. in `notes.md`); pedestal intake
+stays `blocked(ars_nouveau:arcane_pedestal)`; the random action is not ported
+but `progress` is counted (+1 per fuel).
+
+## Upstream defects fixed
+
+- **Volcanic progress double-count** (`VolcanicSourcelinkTile.java:34-35,62,84`):
+  `getSourceValue` mutates `this.progress` as a side effect and the tick
+  calls it twice for one item (once for the value, once inside
+  `canConsumeEntireItem`), so one coal credits progress twice upstream. The
+  port computes (source, progress) once per candidate and credits progress
+  once (coal: +1, asserted in e2e J). User-visible effect upstream is only
+  faster heat for the random action, which this slice does not port; worth an
+  upstream report only if the orchestrator asks.

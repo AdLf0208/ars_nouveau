@@ -34,6 +34,8 @@ pub const TURRET_RANGE: f64 = 8.0;
 pub const SOURCE_RANGE: i32 = 10;
 /// `MycelialSourcelinkTile.tick`: intake runs on `gameTime % 40 == 0`.
 pub const MYCELIAL_PERIOD: i64 = 40;
+/// `VolcanicSourcelinkTile.tick`: intake runs on `gameTime % 20 == 0`.
+pub const VOLCANIC_PERIOD: i64 = 20;
 
 /// The vanilla crops the field counts, with the `age` they are grown at
 /// (`CropBlock`'s 0..7, `BeetrootBlock`'s 0..3, `SweetBerryBushBlock`'s 0..3,
@@ -203,6 +205,32 @@ pub fn is_magic_food(item: &str) -> bool {
 #[must_use]
 pub fn intake_due(game_time: i64) -> bool {
     game_time.rem_euclid(MYCELIAL_PERIOD) == 0
+}
+
+/// The source one fuel item is worth to the volcanic sourcelink, as
+/// `VolcanicSourcelinkTile.getSourceValue` computes it for a plain fuel:
+/// `burnTime / 12` over the stack's smelting burn time in ticks (coal 1600
+/// earns exactly 133). No burn time, or none left, earns nothing. The
+/// blazing-log/archwood/fire-essence branches are not here: those items are
+/// not carried by this port (see notes.md).
+#[must_use]
+pub fn fuel_source(burn_time: i32) -> i32 {
+    if burn_time <= 0 { 0 } else { burn_time / 12 }
+}
+
+/// The random-action progress one consumed fuel earns upstream
+/// (`VolcanicSourcelinkTile.getSourceValue`: `progress += 1` for a burnable
+/// item). Cited once here because upstream adds it inside the value call
+/// (and again in its consume check); this port credits it once per item.
+#[must_use]
+pub fn fuel_progress() -> i32 {
+    1
+}
+
+/// Whether the volcanic link takes fuel on this game tick (`gameTime % 20 == 0`).
+#[must_use]
+pub fn volcanic_intake_due(game_time: i64) -> bool {
+    game_time.rem_euclid(VOLCANIC_PERIOD) == 0
 }
 
 /// The `age` at which `block` is grown, if it is a crop this slice counts.
@@ -647,5 +675,41 @@ mod tests {
         assert!(intake_due(400));
         assert!(!intake_due(39));
         assert!(!intake_due(41));
+    }
+
+    #[test]
+    fn coal_is_worth_a_hundred_thirty_three_source() {
+        // VolcanicSourcelinkTile.getSourceValue: burnTime / 12, coal 1600.
+        assert_eq!(fuel_source(1600), 133);
+    }
+
+    #[test]
+    fn fuel_source_follows_burn_time_over_twelve_per_fuel() {
+        assert_eq!(fuel_source(1600), 133, "charcoal: 1600 / 12");
+        assert_eq!(fuel_source(300), 25, "oak log: 300 / 12");
+        assert_eq!(fuel_source(100), 8, "stick: 100 / 12");
+        assert_eq!(fuel_source(2400), 200, "blaze rod: 2400 / 12");
+        assert_eq!(fuel_source(20_000), 1666, "lava bucket: 20000 / 12");
+        assert_eq!(fuel_source(16_000), 1333, "coal block: 16000 / 12");
+    }
+
+    #[test]
+    fn a_non_fuel_is_worth_nothing_to_the_volcanic_link() {
+        assert_eq!(fuel_source(0), 0, "bread has no burn time");
+        assert_eq!(fuel_source(-100), 0, "a negative burn time is no fuel");
+        assert_eq!(fuel_progress(), 1, "one progress per fuel consumed");
+    }
+
+    #[test]
+    fn the_volcanic_link_feeds_every_twenty_ticks() {
+        assert_eq!(
+            VOLCANIC_PERIOD, 20,
+            "VolcanicSourcelinkTile.tick: gameTime % 20"
+        );
+        assert!(volcanic_intake_due(0));
+        assert!(volcanic_intake_due(20));
+        assert!(volcanic_intake_due(400));
+        assert!(!volcanic_intake_due(19));
+        assert!(!volcanic_intake_due(21));
     }
 }
