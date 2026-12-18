@@ -87,14 +87,24 @@ def main() -> int:
             run("give", item, str(n))
         wait(3)
         run("interact", x, y, z)
-        # Menu opening lags under load (measured red on the third recipe):
-        # poll for the slots instead of trusting one fixed wait.
-        for _ in range(60):
-            if "slots" in run("screen"):
-                break
-            wait(2)
-        else:
-            raise SystemExit("crafting table menu never opened")
+        # Menu opening lags under load, and a single interact can miss the
+        # table's raycast entirely (measured red on the seventh recipe):
+        # re-aim and re-interact while no menu is open, poll for the slots
+        # instead of trusting one fixed wait.
+        for attempt in range(6):
+            for _ in range(20):
+                if "slots" in run("screen"):
+                    return
+                wait(2)
+            if attempt < 5:
+                run("look-at-block", x, y, z)
+                wait(2)
+                # Re-check immediately before the retry: the menu may have
+                # opened during the aim, and an interact inside it would click.
+                if "slots" in run("screen"):
+                    return
+                run("interact", x, y, z)
+        raise SystemExit("crafting table menu never opened")
 
     failures = []
 

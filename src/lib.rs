@@ -27,8 +27,14 @@
 //! after its dropped fuel) consume a positive food/fuel stack on each
 //! pedestal in the surrounding 3x3x3 (bread = 91, coal = 133, the crafting
 //! remainder taking the slot), and a pedestal outside that cube is never
-//! read. The pure rules are [`runtime`], unit-tested by
-//! `cargo test` alone; this file is only the game glue.
+//! read. Slice 8 carries the volcanic bonus items - the blazing log, one
+//! archwood log declared in upstream's `c:logs/archwood` tag, and fire
+//! essence - and both volcanic passes (dropped and pedestal) value them as
+//! upstream does: a blazing log is `burnTime/12 + 100` with five extra
+//! progress, an archwood-tag log `burnTime/12 + 50` with three, and fire
+//! essence a flat 2,000 source with no progress of its own. The pure rules
+//! are [`runtime`], unit-tested by `cargo test` alone; this file is only the
+//! game glue.
 //!
 //! Gate at `11cd443` (see `notes.md`, migration section): BE Parts
 //! (`block_entity_type`/`block_entity_part`, `block_entity_ticks`/`block_entity_tick`),
@@ -55,10 +61,10 @@ use runtime::{
     POTION_JAR_DRAIN, PUSH_RANGE, PotionContents, PotionEffect, SOURCE_RANGE, Store,
     VITALIC_BABY_SOURCE, VITALIC_BREEDING_SOURCE, VITALIC_DEATH_SOURCE, VITALIC_RANGE,
     alchemical_accepts, alchemical_intake_due, cast_target, crop_max_age, event_in_range,
-    field_source, fill_state, food_progress, food_source, fuel_progress, fuel_source, intake_due,
-    is_magic_food, is_mature_crop, offsets_within, pedestal_after_consume, pedestal_positions,
-    potion_add, potion_can_accept, potion_jar_ready, potion_remove, potion_source, push_due,
-    push_target, saturation_modifier, take_across, transfer, vitalic_age_step, vitalic_blacklisted,
+    field_source, fill_state, food_progress, food_source, intake_due, is_magic_food,
+    is_mature_crop, offsets_within, pedestal_after_consume, pedestal_positions, potion_add,
+    potion_can_accept, potion_jar_ready, potion_remove, potion_source, push_due, push_target,
+    saturation_modifier, take_across, transfer, vitalic_age_step, vitalic_blacklisted,
     vitalic_can_accept, vitalic_intake_due, volcanic_intake_due, within_manhattan,
 };
 
@@ -81,6 +87,13 @@ const TURRET: &str = "ars_nouveau:basic_spell_turret";
 /// The arcane pedestal (`BlockRegistry.ARCANE_PEDESTAL`): the one-slot
 /// holder the mycelial and volcanic links feed from.
 const PEDESTAL: &str = "ars_nouveau:arcane_pedestal";
+/// The blazing log (`BlockRegistry.BLAZING_LOG`): +100 source / +5 progress.
+const BLAZING_LOG: &str = "ars_nouveau:blazing_log";
+/// The fire essence (`ItemsRegistry.FIRE_ESSENCE`): the source is set to 2,000.
+const FIRE_ESSENCE: &str = "ars_nouveau:fire_essence";
+/// Upstream's `ItemTagProvider.ARCHWOOD_LOG_TAG` (`c:logs/archwood`):
+/// +50 source / +3 progress.
+const ARCHWOOD_LOG_TAG: &str = "c:logs/archwood";
 
 /// Block entity type names (this mod's namespace, one per block).
 const LINK_TYPE: &str = "agronomic_sourcelink";
@@ -1028,7 +1041,7 @@ fn potion_contents_of(host: &dyn Host, stack: &ItemStack) -> Option<PotionConten
 /// would not fit is skipped while the link holds source (canConsumeEntireItem).
 /// The crafting remainder (a lava bucket's bucket) is not returned: same
 /// recorded gap as the mycelial link; coal has no remainder. Answers the new
-/// progress (+1 per fuel burned, credited once - see runtime::fuel_progress)
+/// progress (as fuel_value returns it, credited once for the item)
 /// and whether an item was consumed (upstream returns after one, so the
 /// pedestal pass runs only when this answers false).
 fn burn_fuel(
@@ -1062,7 +1075,8 @@ fn burn_fuel(
             continue;
         };
         let burn_time = host.item_burn_time(stack.item()).unwrap_or(0);
-        let value = fuel_source(burn_time);
+        let (value, progress_delta) =
+            runtime::fuel_value(burn_time, fuel_bonus(&*host, stack.item()));
         if value <= 0 {
             continue;
         }
@@ -1075,7 +1089,7 @@ fn burn_fuel(
         };
         if consumed {
             link.insert(value);
-            progress = progress.saturating_add(fuel_progress());
+            progress = progress.saturating_add(progress_delta);
             return (progress, true);
         }
     }
@@ -1287,7 +1301,8 @@ fn burn_pedestal_fuel(
         let Some(key) = stack_of(&*host, &id, 1).map(|stack| stack.item()) else {
             continue;
         };
-        let value = fuel_source(host.item_burn_time(key).unwrap_or(0));
+        let burn_time = host.item_burn_time(key).unwrap_or(0);
+        let (value, progress_delta) = runtime::fuel_value(burn_time, fuel_bonus(&*host, key));
         if value <= 0 {
             continue;
         }
@@ -1296,9 +1311,41 @@ fn burn_pedestal_fuel(
         }
         consume_pedestal_slot(host, level, cell, &id, count);
         link.insert(value);
-        progress = progress.saturating_add(fuel_progress());
+        progress = progress.saturating_add(progress_delta);
     }
     progress
+}
+
+/// The bonus family of a fuel item, as `VolcanicSourcelinkTile.getSourceValue`
+/// tests it: the blazing log first, else the `c:logs/archwood` tag, then fire
+/// essence (which can also be a log member, but never reaches that branch).
+fn fuel_bonus(host: &dyn Host, item: mod_api::ItemKey) -> runtime::FuelBonus {
+    let id = item.id(host);
+    if id == BLAZING_LOG {
+        return runtime::FuelBonus::BlazingLog;
+    }
+    if item_in_tag(host, item, ARCHWOOD_LOG_TAG) {
+        return runtime::FuelBonus::ArchwoodLog;
+    }
+    if id == FIRE_ESSENCE {
+        return runtime::FuelBonus::FireEssence;
+    }
+    runtime::FuelBonus::None
+}
+
+/// Whether `item` is in the merged item tag `tag` (`Tags::is_in_tag`).
+/// The name is resolved per call: a `TagKey` belongs to one host's key table,
+/// so it is not cached across ticks, and one lookup per scanned item is cheap
+/// next to the tag walk `item_tags` would do. An unknown tag, or tags that are
+/// not loaded yet, answer false.
+fn item_in_tag(host: &dyn Host, item: mod_api::ItemKey, tag: &str) -> bool {
+    let Some(key) = Identifier::parse(tag)
+        .ok()
+        .and_then(|id| host.tags().key(&id))
+    else {
+        return false;
+    };
+    host.tags().is_in_tag(item, key).unwrap_or(false)
 }
 
 /// One main-hand click on the pedestal with an item in hand

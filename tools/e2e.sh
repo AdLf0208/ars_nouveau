@@ -3,8 +3,8 @@
 # the crop-fed source loop, proven on the final bytes through `horizon-ctl`.
 #
 # The game is a launcher-built client carrying this package (no `--dev-mod`):
-#   ports/tools/launcher-game.sh build ars_nouveau --port ports/ars_nouveau
-#   eval "$(ports/tools/launcher-game.sh env ars_nouveau)"
+#   ports/tools/gh-slice.sh prepare (hosted) ars_nouveau --port ports/ars_nouveau
+#   eval "$(ports/tools/hosted workflow env (gh-slice.sh) ars_nouveau)"
 #   ports/tools/build-slot.sh run --job e2e-arsnouveau --port ports/ars_nouveau \
 #       --step e2e -- bash ports/ars_nouveau/tools/e2e.sh
 #
@@ -72,8 +72,17 @@
 #     rises by exactly 133.
 #  V  pedestal out of cube: a bread on a pedestal at dx=2 from a mycelial
 #     link (outside the surrounding 3x3x3) credits nothing; jar 0, slot kept.
+#  W/X/Y/Z  volcanic bonus identities, one dropped item at a time beside
+#     station J, cumulative and exact: an oak log is 300/12 = 25 (control);
+#     a blazing log is 25 + 100 = 125 with progress +5; a red archwood log
+#     (c:logs/archwood) 25 + 50 = 75 with progress +3; fire essence sets the
+#     source to exactly 2000 and adds no progress. U2 repeats the blazing
+#     log on the volcanic pedestal: the same exact 125.
+#  vision  two frames after the assertions (the volcanic station with a
+#     blazing log beside it; the archwood log and fire essence on the floor),
+#     read-open by the agent and never committed.
 # SELFTEST=1 flips A's assertion (jar must read 0) -> FAIL + EXIT:1.
-# CONTROL=1 (with CONTROL_GAME from launcher-game.sh env) first launches the
+# CONTROL=1 (with CONTROL_GAME from hosted workflow env (gh-slice.sh)) first launches the
 # unmodded game: the jar id and the `/arsnouveau` command must be unknown there.
 set -Eeuo pipefail
 export LC_ALL=C
@@ -83,15 +92,16 @@ CONTROL=${CONTROL:-0}
 SELFTEST=${SELFTEST:-0}
 KEEP=${KEEP:-0}
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/ars_nouveau
-PIN_BIN=$CLONE/ports/_shared/bin/horizon-11cd443
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
+PIN_BIN=$CLONE/ports/_shared/bin/horizon-7ec3f5b
 CTL=${CTL:-$PIN_BIN/horizon-ctl}
 GAME=${GAME:-}
 CONTROL_GAME=${CONTROL_GAME:-}
 RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
 SOCK=${SOCK:-/tmp/opencode/ars_nouveau-e2e.sock}
 SCRATCH_PARENT=${E2E_TMP:-/tmp/opencode}
+SHOT_DIR=${SHOT_DIR:-}
 WORLD=ArsNouveauE2E
 CONTROL_WORLD=ArsNouveauControl
 X0=260
@@ -115,18 +125,29 @@ POTION_VALUE=249
 VITALIC_BABY_VALUE=10
 VITALIC_DEATH_VALUE=200
 VITALIC_BREEDING_VALUE=600
+# Slice 8: volcanic bonus identities. Every carried log is a 300-burn log at
+# 26.3, so oak = 300/12 = 25, archwood = 25+50, blazing = 25+100; fire essence
+# sets its source to 2000 whatever its (absent) burn time.
+OAK_LOG_VALUE=25
+ARCHWOOD_LOG_VALUE=75
+BLAZING_LOG_VALUE=125
+FIRE_ESSENCE_VALUE=2000
+BLAZING_LOG=ars_nouveau:blazing_log
+ARCHWOOD_LOG=ars_nouveau:red_archwood_log
+FIRE_ESSENCE=ars_nouveau:fire_essence
 FLOOR=100
 Y=$((FLOOR + 1))
 SOURCE=0 MATURE=0 CASTS=0 SPENT=0 T=0 JAR_FILL=0 PROGRESS=0 FILL_AMOUNT= EFFECTS= ITEM= PCOUNT=
 
 [ -x "$CTL" ] || { echo "missing horizon-ctl: $CTL" >&2; exit 1; }
-[ -n "$GAME" ] && [ -x "$GAME" ] || { echo "GAME unset/missing: run launcher-game.sh build + env first" >&2; echo "EXIT:1"; exit 1; }
+[ -n "$GAME" ] && [ -x "$GAME" ] || { echo "GAME unset/missing: run gh-slice.sh prepare (hosted) + env first" >&2; echo "EXIT:1"; exit 1; }
 [ -d "$RES/assets" ] || { echo "missing prepared resources: $RES" >&2; exit 1; }
-# The launcher game must carry this mod: the stub loads libars_nouveau.so
-# beside it, and this port's block id is compiled into that library (the stub
-# itself carries no mod strings).
-MOD_SO="$(dirname "$GAME")/libars_nouveau.so"
-[ -f "$MOD_SO" ] || MOD_SO=$GAME
+# The launcher game must carry this mod: its library loads beside the game or
+# from horizon-native-mods/ in the same export (both layouts occur), and this
+# port's block id is compiled into that library (the stub itself carries no
+# mod strings).
+MOD_SO=$(find "$(dirname "$GAME")" -name 'libars_nouveau.so' -print -quit 2>/dev/null || true)
+[ -n "$MOD_SO" ] || MOD_SO=$GAME
 strings -a "$MOD_SO" | grep -F 'ars_nouveau:agronomic_sourcelink' >/dev/null \
     || { echo "FAIL: $MOD_SO is not this port's mod library (no ars_nouveau in it)" >&2; echo "EXIT:1"; exit 1; }
 
@@ -327,7 +348,7 @@ info $X0 $Y 6
 [ "$SOURCE" = 0 ] || fail "the link still holds $SOURCE source: it pushes what it samples"
 jar_source $((X0 + 1)) $Y 6
 if [ "$SELFTEST" = 1 ]; then
-    echo "(selftest: asserting the jar holds 0)"
+    echo "(selftest, must fail)"
     [ "$SOURCE" = 0 ] || fail "selftest: the jar holds $SOURCE source, so the field is doing work"
 fi
 [ "$SOURCE" -gt 0 ] || fail "the jar took no source from an 81-crop field"
@@ -533,6 +554,72 @@ L_ITEMS=$(item_entities_at 268 "$Y" -19)
 [ "${L_ITEMS:-0}" -ge 1 ] || fail "the bread beside the volcanic link vanished (found ${L_ITEMS:-none})"
 echo "  bread beside the volcanic link: jar still $SOURCE, progress=1, bread entity remains (inert, upstream)"
 
+echo "== W/X/Y/Z: the volcanic bonus items (blazing log, archwood tag, fire essence) =="
+# One dropped item at a time beside station J's link, cumulative and exact
+# from the coal leg above (jar $COAL_VALUE, progress 1). Leftover item entities
+# are cleared first so the scan and the counts see only the item under test.
+clear_items() { ctl command "execute in minecraft:the_end run kill @e[type=minecraft:item]" >/dev/null; ctl wait 4 >/dev/null; }
+drop_item() { # drop_item ITEM
+    ctl command "execute in minecraft:the_end run summon minecraft:item 268.5 102.5 -18.5 {Item:{id:\"$1\",count:1},Motion:[0.0,0.0,0.0],PickupDelay:32767s}" >/dev/null
+    ctl wait 6 >/dev/null
+}
+
+echo "== W: a plain oak log is worth exactly 25 (burn 300 / 12, control) =="
+clear_items
+drop_item minecraft:oak_log
+ctl wait 220 >/dev/null
+info 268 $Y -20
+[ "${SOURCE:-x}" = 0 ] || fail "the volcanic link still holds $SOURCE after the oak-log push"
+[ "${PROGRESS:-x}" = 2 ] || fail "oak progress is ${PROGRESS:-none}, expected 2 (1 coal + 1 log)"
+jar_source 269 $Y -20
+[ "$SOURCE" = $((COAL_VALUE + OAK_LOG_VALUE)) ] \
+    || fail "one oak log raised the jar to $SOURCE, expected exactly $((COAL_VALUE + OAK_LOG_VALUE)) (133 + 300/12)"
+W_ITEMS=$(item_entities_at 268 "$Y" -19)
+[ "${W_ITEMS:-x}" = 0 ] || fail "the oak log entity was not consumed ($W_ITEMS left beside the link)"
+echo "  oak log: consumed, progress=2, jar -> $SOURCE (exactly +$OAK_LOG_VALUE)"
+
+echo "== X: a blazing log is worth exactly burn 300 / 12 + 100 = 125, progress +5 =="
+clear_items
+drop_item "$BLAZING_LOG"
+ctl wait 220 >/dev/null
+info 268 $Y -20
+[ "${SOURCE:-x}" = 0 ] || fail "the volcanic link still holds $SOURCE after the blazing-log push"
+[ "${PROGRESS:-x}" = 8 ] || fail "blazing progress is ${PROGRESS:-none}, expected 8 (2 + 1 burn + 5)"
+jar_source 269 $Y -20
+[ "$SOURCE" = $((COAL_VALUE + OAK_LOG_VALUE + BLAZING_LOG_VALUE)) ] \
+    || fail "one blazing log raised the jar to $SOURCE, expected exactly $((COAL_VALUE + OAK_LOG_VALUE + BLAZING_LOG_VALUE)) (158 + 25 + 100)"
+X_ITEMS=$(item_entities_at 268 "$Y" -19)
+[ "${X_ITEMS:-x}" = 0 ] || fail "the blazing log entity was not consumed ($X_ITEMS left beside the link)"
+echo "  blazing log: consumed, progress=8, jar -> $SOURCE (exactly +$BLAZING_LOG_VALUE)"
+
+echo "== Y: an archwood log (c:logs/archwood) is worth 300 / 12 + 50 = 75, progress +3 =="
+clear_items
+drop_item "$ARCHWOOD_LOG"
+ctl wait 220 >/dev/null
+info 268 $Y -20
+[ "${SOURCE:-x}" = 0 ] || fail "the volcanic link still holds $SOURCE after the archwood push"
+[ "${PROGRESS:-x}" = 12 ] || fail "archwood progress is ${PROGRESS:-none}, expected 12 (8 + 1 burn + 3)"
+jar_source 269 $Y -20
+[ "$SOURCE" = $((COAL_VALUE + OAK_LOG_VALUE + BLAZING_LOG_VALUE + ARCHWOOD_LOG_VALUE)) ] \
+    || fail "one archwood log raised the jar to $SOURCE, expected exactly $((COAL_VALUE + OAK_LOG_VALUE + BLAZING_LOG_VALUE + ARCHWOOD_LOG_VALUE)) (283 + 25 + 50)"
+Y_ITEMS=$(item_entities_at 268 "$Y" -19)
+[ "${Y_ITEMS:-x}" = 0 ] || fail "the archwood log entity was not consumed ($Y_ITEMS left beside the link)"
+echo "  archwood log: consumed, progress=12, jar -> $SOURCE (exactly +$ARCHWOOD_LOG_VALUE: the tag, not the burn time)"
+
+echo "== Z: fire essence sets the source to exactly 2000 and adds no progress =="
+clear_items
+drop_item "$FIRE_ESSENCE"
+ctl wait 220 >/dev/null
+info 268 $Y -20
+[ "${SOURCE:-x}" = 0 ] || fail "the volcanic link still holds $SOURCE after the fire-essence push"
+[ "${PROGRESS:-x}" = 12 ] || fail "fire essence advanced progress to ${PROGRESS:-none}, expected still 12 (the essence sets source only)"
+jar_source 269 $Y -20
+[ "$SOURCE" = $((COAL_VALUE + OAK_LOG_VALUE + BLAZING_LOG_VALUE + ARCHWOOD_LOG_VALUE + FIRE_ESSENCE_VALUE)) ] \
+    || fail "fire essence raised the jar to $SOURCE, expected exactly $((COAL_VALUE + OAK_LOG_VALUE + BLAZING_LOG_VALUE + ARCHWOOD_LOG_VALUE + FIRE_ESSENCE_VALUE)) (358 + 2000)"
+Z_ITEMS=$(item_entities_at 268 "$Y" -19)
+[ "${Z_ITEMS:-x}" = 0 ] || fail "the fire essence entity was not consumed ($Z_ITEMS left beside the link)"
+echo "  fire essence: consumed, progress=12, jar -> $SOURCE (exactly +$FIRE_ESSENCE_VALUE)"
+
 echo "== K: a coal dropped 20 blocks from a volcanic link is not consumed (control, inert) =="
 # Stand between the two chunks: the link's chunk (z=-34) must tick for this
 # control to mean anything, and the coal's chunk (z=-14) must stay listed.
@@ -589,6 +676,9 @@ fill_with_strength_potion() { # fill_with_strength_potion JARX JARZ — one cust
         [ "$HELD_ITEM" = "minecraft:potion" ] && break
     done
     echo "  held after select: ${HELD_ITEM:-none} (inventory counts: $(ctl inventory | jq -c '.counts'))" >&2
+    # The selected stack's own NBT: proves what the potion carries (the
+    # custom_effects patch) when a fill is refused.
+    echo "  selected stack: $(ctl command "data get entity @s SelectedItem" 2>&1 | head -c 300)" >&2
     # The interact raycast can miss under machine load (measured red at
     # slice 5: fill stayed 0 with the reply discarded, and again with a
     # verified held potion but no aim). Aim at the face first, and retry
@@ -597,12 +687,15 @@ fill_with_strength_potion() { # fill_with_strength_potion JARX JARZ — one cust
     for _ in 1 2 3 4 5; do
         ctl look-at-block "$1" "$Y" "$2" west >/dev/null 2>&1 || true
         ctl wait 2 >/dev/null
-        echo "  interact $1 $Y $2 west: $(ctl interact "$1" "$Y" "$2" west --sneak 2>&1)" >&2
+        echo "  interact $1 $Y $2 west: $(ctl interact "$1" "$Y" "$2" west 2>&1)" >&2
         ctl wait 6 >/dev/null
         info "$1" "$Y" "$2"
         [ "${FILL_AMOUNT:-0}" != 0 ] && break
         ctl wait 6 >/dev/null
     done
+    if [ "${FILL_AMOUNT:-0}" = 0 ]; then
+        echo "  player effects after the refused fill: $(ctl command "data get entity @s ActiveEffects" 2>&1 | head -c 300)" >&2
+    fi
 }
 
 echo "== M: one strength potion bottle fills the jar 100; the link drains it and the jar rises exactly 249 =="
@@ -644,7 +737,7 @@ ctl command "clear @s minecraft:potion" >/dev/null
 ctl give minecraft:potion 1 >/dev/null
 ctl wait 5 >/dev/null
 ctl select minecraft:potion >/dev/null
-ctl interact 280 $Y 12 west --sneak >/dev/null
+ctl interact 280 $Y 12 west >/dev/null
 ctl wait 6 >/dev/null
 info 280 $Y 12
 [ "${FILL_AMOUNT:-x}" = 0 ] || fail "a water potion filled the jar to ${FILL_AMOUNT:-none}, expected 0 (canAccept refuses water)"
@@ -901,10 +994,22 @@ pedestal_place() { # pedestal_place ITEM PX PY PZ BX BZ FACE — give 1 in survi
     [ "$held" = "$1" ] || fail "the $1 select never held (held=${held:-none})"
     ctl command "execute in minecraft:the_end run tp @s $2 $3 $4" >/dev/null
     ctl wait 5 >/dev/null
-    ctl look-at-block "$5" "$Y" "$6" "$7" >/dev/null 2>&1 || true
-    ctl wait 2 >/dev/null
-    ctl interact "$5" "$Y" "$6" "$7" >/dev/null
-    ctl wait 6 >/dev/null
+    # Retry the interact only while the slot still reads empty (the slice-5
+    # M-leg pattern: a single raycast can miss under machine load - measured
+    # red in slice 7's first run, slot none, hand still holding the bread).
+    # The held check stops the loop before a second interact could run with
+    # an empty hand (which would be a take-back, not a place).
+    for _ in 1 2 3 4 5; do
+        ctl look-at-block "$5" "$Y" "$6" "$7" >/dev/null 2>&1 || true
+        ctl wait 2 >/dev/null
+        ctl interact "$5" "$Y" "$6" "$7" >/dev/null
+        ctl wait 6 >/dev/null
+        held=$(ctl inventory | jq -r '.held.item // empty')
+        [ "$held" = "$1" ] || break
+        info "$5" "$Y" "$6"
+        [ "${ITEM:-none}" != none ] && break
+        ctl wait 6 >/dev/null
+    done
 }
 
 pedestal_take() { # pedestal_take PX PY PZ BX BZ FACE — empty hand, interact; the stack spawns at the player
@@ -914,10 +1019,16 @@ pedestal_take() { # pedestal_take PX PY PZ BX BZ FACE — empty hand, interact; 
     local held
     held=$(ctl inventory | jq -r '.held.item // empty')
     [ -z "$held" ] || fail "the hand was not empty before take-back (held=$held)"
-    ctl look-at-block "$4" "$Y" "$5" "$6" >/dev/null 2>&1 || true
-    ctl wait 2 >/dev/null
-    ctl interact "$4" "$Y" "$5" "$6" >/dev/null
-    ctl wait 8 >/dev/null
+    # Same retry pattern as pedestal_place: retry only while the slot still
+    # holds its item (an empty-pedestal interact is inert, so this is safe).
+    for _ in 1 2 3 4 5; do
+        ctl look-at-block "$4" "$Y" "$5" "$6" >/dev/null 2>&1 || true
+        ctl wait 2 >/dev/null
+        ctl interact "$4" "$Y" "$5" "$6" >/dev/null
+        ctl wait 8 >/dev/null
+        info "$4" "$Y" "$5"
+        [ "${ITEM:-none}" = none ] && break
+    done
 }
 
 echo "== T: one bread on a pedestal beside the mycelial link is worth exactly 91 =="
@@ -992,6 +1103,30 @@ info 287 $Y -30
 [ "${ITEM:-x}" = none ] || fail "the pedestal still holds item=${ITEM:-none} after the coal, expected none"
 echo "  1 pedestal coal: slot coal x1 -> empty, jar 0 -> $COAL_VALUE (exactly $COAL_VALUE)"
 
+echo "== U2: a blazing log on the volcanic pedestal credits exactly 125 =="
+# Stage the intake off while the slot is asserted (jar full so no push can
+# move anything, link full so the %20 gate refuses), then zero the link first
+# and the jar second for the real consume (slice-5 M pattern, as T/U).
+set_source 289 $Y -30 10000
+set_source 288 $Y -30 20000
+pedestal_place "$BLAZING_LOG" 285.5 $Y -29.5 287 -30 west
+info 287 $Y -30
+[ "${ITEM:-x}" = "$BLAZING_LOG" ] || fail "the volcanic pedestal holds item=${ITEM:-none}, expected $BLAZING_LOG"
+[ "${PCOUNT:-x}" = 1 ] || fail "the volcanic pedestal holds count=${PCOUNT:-none}, expected exactly 1"
+[ "$(inv_count "$BLAZING_LOG")" = 0 ] || fail "placing left the blazing log in the survival hand, expected exactly one taken"
+set_source 288 $Y -30 0
+set_source 289 $Y -30 0
+ctl wait 220 >/dev/null
+info 288 $Y -30
+[ "${SOURCE:-x}" = 0 ] || fail "the volcanic link still holds $SOURCE after the pedestal push cycles"
+[ "${PROGRESS:-x}" = 7 ] || fail "blazing pedestal progress is ${PROGRESS:-none}, expected 7 (1 coal + 1 burn + 5)"
+jar_source 289 $Y -30
+[ "$SOURCE" = "$BLAZING_LOG_VALUE" ] \
+    || fail "one pedestal blazing log raised the jar to $SOURCE, expected exactly $BLAZING_LOG_VALUE (300/12 + 100)"
+info 287 $Y -30
+[ "${ITEM:-x}" = none ] || fail "the pedestal still holds item=${ITEM:-none} after the blazing log, expected none"
+echo "  1 pedestal blazing log: slot -> empty, jar 0 -> $SOURCE (exactly $BLAZING_LOG_VALUE, the same value as the dropped leg)"
+
 echo "== V: a pedestal at dx=2 from the mycelial link credits nothing (outside the cube) =="
 pedestal_place minecraft:bread 255.5 $Y -17.5 254 -18 east
 info 254 $Y -18
@@ -1029,4 +1164,41 @@ ctl wait 3
 [ -z "$rejected" ] || fail "the server rejected a carried recipe ingredient (see lines above)"
 echo "  no recipe ingredient was rejected at load"
 
-echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, the crop-fed loop's turret casts, eating bread credits no mycelial source while one dropped bread raises its jar by exactly 91 and a bread 20 blocks away is inert, one dropped coal raises a volcanic jar by exactly 133 while a coal 20 blocks away and a bread beside the link credit nothing, one strength potion bottle filling the potion jar below the alchemical link drains to raise its jar by exactly 249 while a refused water potion and an out-of-reach filled jar credit nothing, one baby pig aged by the vitalic link raises its jar by exactly 10 while a baby 20 blocks away and the same pig grown credit nothing, a death beside the vitalic link raises its jar by exactly 200 and a breeding beside it by exactly 600 while a death 20 blocks away credits nothing, one bread on an arcane pedestal beside the mycelial link raises its jar by exactly 91 and one coal on the volcanic link's pedestal by exactly 133 while a bread there and a bread on a pedestal outside the 3x3x3 credit nothing, and all nine carried recipes craft in a real crafting table with no rejected ingredient"
+# ------------------------------------------------------------------ vision
+# Frames are captured inside this same default leg after the assertions, for
+# the read-open check (never a separate rebuild or lease). SHOT_DIR is the
+# hosted workflow's e2e-shots/ (uploaded as e2e-shots-<runid>).
+echo "== vision: frames of the volcanic station and the carried bonus items =="
+SHOT_DIR=${SHOT_DIR:-$SCRATCH/shots}
+mkdir -p "$SHOT_DIR"
+SHOTS_OK=0
+SHOTS_TRIED=0
+shot() { # shot NAME
+    local out="$SHOT_DIR/$1.png"
+    SHOTS_TRIED=$((SHOTS_TRIED + 1))
+    if ctl screenshot "$out" >/dev/null 2>&1 && [ -s "$out" ]; then
+        SHOTS_OK=$((SHOTS_OK + 1))
+        echo "  screenshot: $out"
+    else
+        echo "  screenshot $1 FAILED (recorded; no visual claim for it)" >&2
+    fi
+}
+ctl command "gamemode creative @s" >/dev/null
+ctl command "clear @s" >/dev/null
+clear_items
+ctl command "execute in minecraft:the_end run tp @s 271.5 $Y -19.5" >/dev/null
+# Two blocks east of the link: outside its inflate-1 intake box, so the frame
+# shows the item instead of racing the next %20 consume.
+ctl command "execute in minecraft:the_end run summon minecraft:item 269.5 101.5 -19.5 {Item:{id:\"$BLAZING_LOG\",count:1},Motion:[0.0,0.0,0.0],PickupDelay:32767s}" >/dev/null
+ctl look-at-block 268 $Y -20 >/dev/null 2>&1 || true
+ctl wait 5 >/dev/null
+shot volcanic-blazing-log
+ctl command "execute in minecraft:the_end run summon minecraft:item 266.5 101.5 -16.5 {Item:{id:\"$ARCHWOOD_LOG\",count:1},Motion:[0.0,0.0,0.0],PickupDelay:32767s}" >/dev/null
+ctl command "execute in minecraft:the_end run summon minecraft:item 267.5 101.5 -16.5 {Item:{id:\"$FIRE_ESSENCE\",count:1},Motion:[0.0,0.0,0.0],PickupDelay:32767s}" >/dev/null
+ctl command "execute in minecraft:the_end run tp @s 267.5 $Y -13.5" >/dev/null
+ctl look-at-block 267 $FLOOR -17 >/dev/null 2>&1 || true
+ctl wait 10 >/dev/null
+shot bonus-items
+echo "  frames taken: $SHOTS_OK/$SHOTS_TRIED (read-open by the agent, never committed)"
+
+echo "PASS: 81 grown crops feed whole 1,620-source cycles into the jar (fill exact, block state exact), a link 20 blocks away is inert, one cast on exactly 25 source spends 25 and takes exactly 5.0 health, an empty jar casts nothing, the crop-fed loop's turret casts, eating bread credits no mycelial source while one dropped bread raises its jar by exactly 91 and a bread 20 blocks away is inert, one dropped coal raises a volcanic jar by exactly 133 while a coal 20 blocks away and a bread beside the link credit nothing, one strength potion bottle filling the potion jar below the alchemical link drains to raise its jar by exactly 249 while a refused water potion and an out-of-reach filled jar credit nothing, one baby pig aged by the vitalic link raises its jar by exactly 10 while a baby 20 blocks away and the same pig grown credit nothing, a death beside the vitalic link raises its jar by exactly 200 and a breeding beside it by exactly 600 while a death 20 blocks away credits nothing, one bread on an arcane pedestal beside the mycelial link raises its jar by exactly 91 and one coal on the volcanic link's pedestal by exactly 133 while a bread there and a bread on a pedestal outside the 3x3x3 credit nothing, one dropped oak log raises a volcanic jar by exactly 25 while a blazing log raises it by exactly 125 with progress +5, an archwood-tag log by exactly 75 with +3 and fire essence sets exactly 2,000 with no progress, the same blazing log on the volcanic pedestal credits the same exact 125, and all nine carried recipes craft in a real crafting table with no rejected ingredient"

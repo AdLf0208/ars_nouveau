@@ -1,5 +1,8 @@
 # Ars Nouveau for Horizon — migration slice: the source loop, one flat native `.hmod`.
 #
+# Re-cut 2026-12-18 at the campaign pin `7ec3f5b` for slice 8 (the volcanic
+# bonus items: blazing log, the `c:logs/archwood` tag, fire essence).
+#
 # Migrated 2026-12-13 from the retired `.hnmod` bundle at pin `1d63e0a` to the
 # SDK layout at pin `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`. This manifest is
 # the only identity. `src/runtime.rs` is slice 1's pure logic plus slice 2's
@@ -14,7 +17,7 @@
 # publication is the orchestrator/publisher's step.
 id = "ars_nouveau"
 name = "Ars Nouveau"
-version = "0.2.5"
+version = "0.2.6"
 description = """Ars Nouveau for Horizon: a crop-fed agronomic sourcelink earns 20 source per grown
 crop in its 15-block sphere and pushes it every 100 ticks into a source jar within
 Manhattan 5; a mycelial sourcelink consumes dropped food beside it every 40 ticks
@@ -27,7 +30,9 @@ right-clicked on the potion jar fills it by 100; a vitalic sourcelink ages each 
 beside it by 500 ticks every 60 ticks for 10 source a baby and is credited 600 for a
 breeding and 200 for a death within sphere 15, pushing on the same cycle; an arcane pedestal holds one
 item that the mycelial (food) and volcanic (fuel) links consume in their surrounding 3x3x3 for the same
-values as dropped items (bread = 91, coal = 133); the jar stores 10,000 source and
+values as dropped items (bread = 91, coal = 133); the volcanic bonus items are carried too: a blazing
+log is worth +100 source and five progress over its burn time, a `c:logs/archwood` log +50 and
+three, and fire essence sets its value to 2,000; the jar stores 10,000 source and
 shows its fill 0..11; a basic spell turret pays 25 source a cast (Projectile + Harm),
 drawn from jars within Manhattan 10, and Harm takes 5.0 health within reach 8."""
 authors = ["baileyholl", "AdLf0208"]
@@ -37,5 +42,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

@@ -8,5 +8,8 @@
   "block.ars_nouveau.potion_jar": "Potion Jar",
   "block.ars_nouveau.basic_spell_turret": "Basic Spell Turret",
   "block.ars_nouveau.arcane_pedestal": "Arcane Pedestal",
+  "item.ars_nouveau.blazing_log": "Blazing Log",
+  "item.ars_nouveau.red_archwood_log": "Red Archwood Log",
+  "item.ars_nouveau.fire_essence": "Fire Essence",
   "itemGroup.ars_nouveau": "Ars Nouveau"
 }

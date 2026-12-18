@@ -123,6 +123,28 @@ def texture(kind: str, fill_rows: int = 0) -> bytes:
                     c = (150, 116, 200)
                 elif x in (0, 15) or y in (0, 15):
                     c = (76, 54, 112)
+            elif kind == "blazing":
+                c = (44, 32, 28)  # charred bark
+                if (x * 5 + y * 7) % 11 == 0 or (x + y * 3) % 13 == 0:
+                    c = (232, 112, 32)  # ember cracks
+                elif x in (0, 15) or y in (0, 15):
+                    c = (28, 20, 18)
+            elif kind == "archwood":
+                c = (118, 52, 44)  # red archwood bark
+                if (x * 3 + y * 5) % 9 == 0:
+                    c = (156, 76, 60)  # bark ridges
+                elif (x * 7 + y) % 17 == 0:
+                    c = (86, 36, 32)
+                elif x in (0, 15) or y in (0, 15):
+                    c = (72, 30, 26)
+            elif kind == "essence":
+                c = (196, 72, 24)  # fire orange
+                if (x * 5 + y * 3) % 7 == 0:
+                    c = (248, 196, 60)  # bright sparks
+                elif (x + y) % 5 == 0:
+                    c = (232, 128, 32)
+                elif x in (0, 15) or y in (0, 15):
+                    c = (120, 36, 12)
             else:  # jar glass + source
                 border = x in (0, 15) or y in (0, 15)
                 if border:
@@ -146,6 +168,26 @@ put("assets/ars_nouveau/textures/block/alchemical_sourcelink.png", texture("alch
 put("assets/ars_nouveau/textures/block/vitalic_sourcelink.png", texture("vitalic"))
 put("assets/ars_nouveau/textures/block/basic_spell_turret.png", texture("turret"))
 put("assets/ars_nouveau/textures/block/arcane_pedestal.png", texture("pedestal"))
+# Slice 8: the volcanic bonus items. Items only - their Archwood blocks are a
+# later slice (FINDINGS §4); every byte here is this generator's own.
+BONUS_ITEMS = (
+    ("blazing_log", "blazing", "Blazing Log"),
+    ("red_archwood_log", "archwood", "Red Archwood Log"),
+    ("fire_essence", "essence", "Fire Essence"),
+)
+for name, kind, _ in BONUS_ITEMS:
+    put(f"assets/ars_nouveau/textures/item/{name}.png", texture(kind))
+    put(
+        f"assets/ars_nouveau/models/item/{name}.json",
+        dump({
+            "parent": "minecraft:item/generated",
+            "textures": {"layer0": f"ars_nouveau:item/{name}"},
+        }),
+    )
+    put(
+        f"assets/ars_nouveau/items/{name}.json",
+        dump({"model": {"type": "minecraft:model", "model": f"ars_nouveau:item/{name}"}}),
+    )
 # Jar fill steps 0..11: model suffixes as slice 1 named them; rows rise monotonically.
 JAR_MODELS = [
     "source_jar0", "source_jar_sliver", "source_jar10", "source_jar20",
@@ -259,6 +301,9 @@ put(
         "block.ars_nouveau.potion_jar": "Potion Jar",
         "block.ars_nouveau.basic_spell_turret": "Basic Spell Turret",
         "block.ars_nouveau.arcane_pedestal": "Arcane Pedestal",
+        "item.ars_nouveau.blazing_log": "Blazing Log",
+        "item.ars_nouveau.red_archwood_log": "Red Archwood Log",
+        "item.ars_nouveau.fire_essence": "Fire Essence",
         "itemGroup.ars_nouveau": "Ars Nouveau",
     }),
 )
@@ -291,6 +336,20 @@ for name, occludes in (
         }
         decl["default_state"] = {"fill": "0"}
     put(f"data/ars_nouveau/horizon/block/{name}.json", dump(decl))
+
+# --- data: slice 8 bonus item declarations + their tag -------------------------
+# The log items copy vanilla oak_log (a 300-burn smelting fuel), as their
+# upstream blocks sit in minecraft:logs_that_burn; fire essence copies
+# glowstone dust (no cooking fuel), upstream giving it no burn time.
+put("data/ars_nouveau/horizon/item/blazing_log.json", dump({"template": "minecraft:oak_log"}))
+put("data/ars_nouveau/horizon/item/red_archwood_log.json", dump({"template": "minecraft:oak_log"}))
+put("data/ars_nouveau/horizon/item/fire_essence.json", dump({"template": "minecraft:glowstone_dust"}))
+# Upstream ItemTagProvider:25,85: c:logs/archwood holds its Archwood logs and
+# woods (and the blazing log). This port carries two of its members.
+put("data/c/tags/item/logs/archwood.json", dump({"values": [
+    "ars_nouveau:blazing_log",
+    "ars_nouveau:red_archwood_log",
+]}))
 
 # --- data: loot (26.3 singular condition) ---------------------------------------
 for name in ("agronomic_sourcelink", "basic_spell_turret", "mycelial_sourcelink", "volcanic_sourcelink", "alchemical_sourcelink", "vitalic_sourcelink", "potion_jar", "source_jar", "arcane_pedestal"):

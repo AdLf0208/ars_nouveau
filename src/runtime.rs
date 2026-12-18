@@ -59,7 +59,15 @@ pub const VITALIC_DEATH_SOURCE: i32 = 200;
 /// AABB by 15 (`VitalicSourcelinkTile.tick:39`) and the event queue's
 /// `eventInRange` is a sphere of 15 (`SourcelinkTile:86-88`).
 pub const VITALIC_RANGE: i32 = 15;
-
+/// `VolcanicSourcelinkTile.getSourceValue`: a blazing log adds this much
+/// source on top of its burn time and credits five more progress.
+pub const BLAZING_LOG_SOURCE: i32 = 100;
+/// `VolcanicSourcelinkTile.getSourceValue`: a member of the
+/// `c:logs/archwood` tag adds this and credits three more progress.
+pub const ARCHWOOD_LOG_SOURCE: i32 = 50;
+/// `VolcanicSourcelinkTile.getSourceValue`: fire essence sets the source to
+/// this, whatever the other branches computed.
+pub const FIRE_ESSENCE_SOURCE: i32 = 2_000;
 /// The vanilla crops the field counts, with the `age` they are grown at
 /// (`CropBlock`'s 0..7, `BeetrootBlock`'s 0..3, `SweetBerryBushBlock`'s 0..3,
 /// `NetherWartBlock`'s 0..3, `TorchflowerCropBlock`'s 0..2,
@@ -233,21 +241,64 @@ pub fn intake_due(game_time: i64) -> bool {
 /// The source one fuel item is worth to the volcanic sourcelink, as
 /// `VolcanicSourcelinkTile.getSourceValue` computes it for a plain fuel:
 /// `burnTime / 12` over the stack's smelting burn time in ticks (coal 1600
-/// earns exactly 133). No burn time, or none left, earns nothing. The
-/// blazing-log/archwood/fire-essence branches are not here: those items are
-/// not carried by this port (see notes.md).
+/// earns exactly 133). No burn time, or none left, earns nothing. This is the
+/// no-bonus case of [`fuel_value`].
 #[must_use]
 pub fn fuel_source(burn_time: i32) -> i32 {
-    if burn_time <= 0 { 0 } else { burn_time / 12 }
+    fuel_value(burn_time, FuelBonus::None).0
 }
 
 /// The random-action progress one consumed fuel earns upstream
 /// (`VolcanicSourcelinkTile.getSourceValue`: `progress += 1` for a burnable
 /// item). Cited once here because upstream adds it inside the value call
 /// (and again in its consume check); this port credits it once per item.
+/// [`fuel_value`] carries the per-item progress, bonus included.
 #[must_use]
 pub fn fuel_progress() -> i32 {
     1
+}
+
+/// What identifying an item as one of upstream's volcanic bonus families is
+/// worth beyond its smelting burn time (`VolcanicSourcelinkTile.getSourceValue`
+/// tests the blazing log, else the `c:logs/archwood` tag, then fire essence).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuelBonus {
+    /// An ordinary fuel: only its burn time counts.
+    None,
+    /// `ars_nouveau:blazing_log`: +100 source, +5 progress.
+    BlazingLog,
+    /// A member of `c:logs/archwood`: +50 source, +3 progress.
+    ArchwoodLog,
+    /// `ars_nouveau:fire_essence`: the source is set to 2,000.
+    FireEssence,
+}
+
+/// The source and progress one fuel item is worth, as
+/// `VolcanicSourcelinkTile.getSourceValue` computes them: `burnTime / 12` and
+/// one progress for a burnable stack, then the blazing log's or archwood tag's
+/// bonus, and fire essence setting the source last (it adds no progress of its
+/// own). Upstream calls this twice per candidate and credits progress twice;
+/// this port calls it once and credits the returned progress once.
+#[must_use]
+pub fn fuel_value(burn_time: i32, bonus: FuelBonus) -> (i32, i32) {
+    let (mut source, mut progress) = if burn_time > 0 {
+        (burn_time / 12, 1)
+    } else {
+        (0, 0)
+    };
+    match bonus {
+        FuelBonus::None => {}
+        FuelBonus::BlazingLog => {
+            source = source.saturating_add(BLAZING_LOG_SOURCE);
+            progress += 5;
+        }
+        FuelBonus::ArchwoodLog => {
+            source = source.saturating_add(ARCHWOOD_LOG_SOURCE);
+            progress += 3;
+        }
+        FuelBonus::FireEssence => source = FIRE_ESSENCE_SOURCE,
+    }
+    (source, progress)
 }
 
 /// Whether the volcanic link takes fuel on this game tick (`gameTime % 20 == 0`).
@@ -947,6 +998,41 @@ mod tests {
         assert_eq!(fuel_source(0), 0, "bread has no burn time");
         assert_eq!(fuel_source(-100), 0, "a negative burn time is no fuel");
         assert_eq!(fuel_progress(), 1, "one progress per fuel consumed");
+    }
+
+    #[test]
+    fn a_plain_fuel_keeps_the_plain_burn_value() {
+        // VolcanicSourcelinkTile.getSourceValue with no log/essence identity.
+        assert_eq!(fuel_value(1600, FuelBonus::None), (133, 1));
+        assert_eq!(fuel_value(300, FuelBonus::None), (25, 1));
+        assert_eq!(fuel_value(0, FuelBonus::None), (0, 0));
+    }
+
+    #[test]
+    fn a_blazing_log_is_worth_its_burn_time_plus_a_hundred() {
+        // VolcanicSourcelinkTile.getSourceValue: burnTime/12, then the
+        // blazing-log branch adds 100 source and 5 progress (oak-log burn
+        // 300 -> 25 + 100 = 125, progress 1 + 5 = 6).
+        assert_eq!(fuel_value(300, FuelBonus::BlazingLog), (125, 6));
+        assert_eq!(
+            fuel_value(0, FuelBonus::BlazingLog),
+            (100, 5),
+            "the branch is additive even with no burn time"
+        );
+    }
+
+    #[test]
+    fn an_archwood_log_is_worth_its_burn_time_plus_fifty() {
+        // The `c:logs/archwood` branch: +50 source, +3 progress (300 -> 75, 4).
+        assert_eq!(fuel_value(300, FuelBonus::ArchwoodLog), (75, 4));
+    }
+
+    #[test]
+    fn fire_essence_is_worth_two_thousand_and_adds_no_progress() {
+        // The essence SETS the source after every other branch; it adds no
+        // progress of its own (300 burn -> the burn's 1, source still 2000).
+        assert_eq!(fuel_value(0, FuelBonus::FireEssence), (2000, 0));
+        assert_eq!(fuel_value(1600, FuelBonus::FireEssence), (2000, 1));
     }
 
     #[test]
